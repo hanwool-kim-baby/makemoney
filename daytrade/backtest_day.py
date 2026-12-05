@@ -1,0 +1,316 @@
+"""단타매매프로그램 1분봉 백테스트 (90분 매매법 · 하이킨아시).
+
+규칙 숫자는 모두 CFG 에 있고, 값은 사용자가 확정한 초기값(decisions D-036, D-038)이다.
+"비교" 항목은 experiments 에서 CFG 를 바꿔 돌린다. 숫자를 바꿀 때는 사용자 확인 후 decisions.md 에 기록.
+
+사용:
+    python -m daytrade.backtest_day --data data/minutes --strategy n90
+    python -m daytrade.backtest_day --data data/minutes --strategy ha
+
+가정(실전보다 유리해질 수 있는 부분은 보수적으로):
+- 신호는 1분봉 **마감** 기준, 체결은 **다음 1분봉 시가** (+슬리피지)
+- 손절은 봉 안에서 저가가 손절가에 닿으면 손절가로 체결(시가가 이미 아래면 시가)
+- 한 봉에서 손절과 다른 신호가 겹치면 손절을 먼저 본다
+- 호가단위·체결 수량 부족은 반영하지 않음 (슬리피지로 대신)
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+
+CFG = {
+    # 공통 (D-036, D-038)
+    "capital": 1_000_000,       # C2 단타 별도 100만원
+    "risk_per_trade": 0.01,     # C4 1회 최대 손실 = 계좌의 1%
+    "max_positions": 1,         # C3 동시 보유 1종목
+    "day_loss_limit": 0.03,     # C5 하루 -3% 이면 중단
+    "day_max_stops": 3,         # C5 손절 3회면 중단
+    "day_max_trades": 5,        # C6 하루 최대 5회
+    "eod_exit": "151500",       # C1 15:15 전량 청산
+    "fee": 0.00015,             # C8 수수료(매수·매도 각각)
+    "tax": 0.0020,              # C8 거래세(매도)
+    "slippage": 0.001,          # C8 슬리피지(매수·매도 각각)
+    # 90분 매매법 (N1~N7)
+    "n90_end": "103000",        # N1 09:00~10:30 신호만
+    "n90_drop": 0.05,           # N2 시초가 대비 이탈폭 (비교: 0.03/0.05/0.07/0.10)
+    "n90_ref": "prev",          # N4 직전 고점: prev=직전 1분봉 고가, n5=최근 5분 최고가
+    "n90_stop": "signal_low",   # N6 손절: signal_low=신호봉 저가, day_low=당일 저가
+    "n90_bigrise": 0.02,        # N7 "크게 오른 뒤" = 매수가 대비 (비교: 0.02/0.03)
+    # 하이킨아시 (H1~H8)
+    "ha_min_gain": 0.04,        # H1 전일 대비 +4% 이상
+    "ha_top_n": 10,             # H1 상승률 상위 10종목
+    "ha_select_end": "100000",  # H2 10:00 까지 고른 종목
+    "ha_min_pullback": 1,       # H4 HA 음봉 1개 이상 눌림
+    "ha_confirm": 2,            # H5 HA 양봉 2개 연속
+    "ha_overheat": 0.20,        # H8 전일 대비 +20% 이상이면 매수 안 함
+    "ha_stop": True,            # H7 눌림 최저가 이탈 시 손절
+}
+
+
+@dataclass
+class Bar:
+    t: str
+    o: float
+    h: float
+    l: float
+    c: float
+    v: float
+
+
+@dataclass
+class Signal:
+    t: str            # 신호봉 시각 (체결은 다음 봉)
+    code: str
+    stop: float
+    kind: str
+
+
+@dataclass
+class Trade:
+    date: str
+    code: str
+    strategy: str
+    entry_t: str
+    entry: float
+    qty: int
+    stop: float
+    exit_t: str = ""
+    exit: float = 0.0
+    reason: str = ""
+    pnl: float = 0.0
+    ret: float = 0.0
+
+
+def load_bars(path: Path) -> list[Bar]:
+    out = []
+    with path.open() as f:
+        for r in csv.DictReader(f):
+            try:
+                b = Bar(r["time"], float(r["open"]), float(r["high"]), float(r["low"]),
+                        float(r["close"]), float(r["volume"] or 0))
+            except (TypeError, ValueError):
+                continue
+            if b.o > 0 and b.h > 0 and b.l > 0 and b.c > 0 and "090000" <= b.t <= "153000":
+                out.append(b)
+    out.sort(key=lambda b: b.t)
+    return out
+
+
+def heikin_ashi(bars: list[Bar]) -> list[tuple[float, float, float, float]]:
+    """(ha_open, ha_high, ha_low, ha_close) 목록."""
+    res = []
+    for i, b in enumerate(bars):
+        hc = (b.o + b.h + b.l + b.c) / 4
+        ho = (b.o + b.c) / 2 if i == 0 else (res[-1][0] + res[-1][3]) / 2
+        res.append((ho, max(b.h, ho, hc), min(b.l, ho, hc), hc))
+    return res
+
+
+# ---------------- 신호 ----------------
+
+def n90_signals(code: str, bars: list[Bar], cfg=CFG) -> list[Signal]:
+    """90분 매매법 매수 신호 (시초가 대비 큰 이탈 후, 직전보다 큰 양봉이 직전 고점 돌파 마감)."""
+    if len(bars) < 3:
+        return []
+    day_open = bars[0].o
+    low_so_far = math.inf
+    out = []
+    for i, b in enumerate(bars):
+        low_so_far = min(low_so_far, b.l)
+        if b.t >= cfg["n90_end"] or i == 0:
+            continue
+        if low_so_far > day_open * (1 - cfg["n90_drop"]):
+            continue
+        p = bars[i - 1]
+        body, pbody = b.c - b.o, abs(p.c - p.o)
+        if body <= 0 or body <= pbody:
+            continue
+        ref = p.h if cfg["n90_ref"] == "prev" else max(x.h for x in bars[max(0, i - 5):i])
+        if b.c <= ref:
+            continue
+        stop = b.l if cfg["n90_stop"] == "signal_low" else low_so_far
+        out.append(Signal(b.t, code, stop, "n90"))
+    return out
+
+
+def n90_exit(bars: list[Bar], i: int, entry: float, peak: float, cfg=CFG) -> bool:
+    """크게 오른 뒤(고가가 매수가 +bigrise 이상 찍은 뒤) 직전보다 큰 음봉이 직전 저점을 깨고 마감."""
+    if peak < entry * (1 + cfg["n90_bigrise"]) or i == 0:
+        return False
+    b, p = bars[i], bars[i - 1]
+    body = b.o - b.c
+    return body > 0 and body > abs(p.c - p.o) and b.c < p.l
+
+
+def ha_watch_times(day: dict[str, list[Bar]], prev_close: dict[str, float], cfg=CFG) -> dict[str, str]:
+    """종목별로 "상승률 상위 N + 전일 대비 +4%↑" 에 처음 든 시각 (select_end 이전만)."""
+    idx = {c: {b.t: b for b in bars} for c, bars in day.items()}
+    times = sorted({b.t for bars in day.values() for b in bars if b.t < cfg["ha_select_end"]})
+    last: dict[str, float] = {}
+    first: dict[str, str] = {}
+    for t in times:
+        for c in day:
+            b = idx[c].get(t)
+            if b:
+                last[c] = b.c
+        ranked = sorted((last[c] / prev_close[c] - 1, c) for c in last if prev_close.get(c))
+        top = [c for g, c in reversed(ranked) if g >= cfg["ha_min_gain"]][:cfg["ha_top_n"]]
+        for c in top:
+            first.setdefault(c, t)
+    return first
+
+
+def ha_signals(code: str, bars: list[Bar], watch_from: str, prev: float, cfg=CFG) -> list[Signal]:
+    """감시 시작 후 HA 음봉(눌림) → HA 양봉 연속 확인 시 매수."""
+    ha = heikin_ashi(bars)
+    out = []
+    reds = greens = 0
+    pull_low = math.inf
+    for i, b in enumerate(bars):
+        if b.t <= watch_from:
+            continue
+        bull = ha[i][3] > ha[i][0]
+        if not bull:
+            if greens:            # 눌림이 새로 시작
+                reds, pull_low = 0, math.inf
+            greens = 0
+            reds += 1
+            pull_low = min(pull_low, b.l)
+            continue
+        if reds >= cfg["ha_min_pullback"]:
+            greens += 1
+            pull_low = min(pull_low, b.l) if greens == 1 else pull_low
+            if greens == cfg["ha_confirm"]:
+                if b.c < prev * (1 + cfg["ha_overheat"]):
+                    out.append(Signal(b.t, code, pull_low if cfg["ha_stop"] else 0.0, "ha"))
+                reds, greens, pull_low = 0, 0, math.inf
+        else:
+            greens = 0
+    return out
+
+
+def ha_exit(ha, i: int) -> bool:
+    return ha[i][3] <= ha[i][0]
+
+
+# ---------------- 하루 실행 ----------------
+
+@dataclass
+class Account:
+    cash: float
+    trades: list[Trade] = field(default_factory=list)
+
+
+def run_day(date: str, day: dict[str, list[Bar]], prev_close: dict[str, float], strategy: str,
+            acct: Account, cfg=CFG) -> None:
+    sigs: list[Signal] = []
+    if strategy in ("n90", "both"):
+        for c, bars in day.items():
+            sigs += n90_signals(c, bars, cfg)
+    if strategy in ("ha", "both"):
+        first = ha_watch_times(day, prev_close, cfg)
+        for c, t in first.items():
+            sigs += ha_signals(c, day[c], t, prev_close[c], cfg)
+    sigs.sort(key=lambda s: (s.t, s.code))
+    start_equity = acct.cash
+    stops = n_trades = 0
+    busy_until = ""
+    for s in sigs:
+        if s.t < busy_until or s.t >= cfg["eod_exit"]:
+            continue
+        if n_trades >= cfg["day_max_trades"] or stops >= cfg["day_max_stops"]:
+            break
+        if acct.cash <= start_equity * (1 - cfg["day_loss_limit"]):
+            break
+        bars = day[s.code]
+        k = next((j for j, b in enumerate(bars) if b.t > s.t), None)
+        if k is None or bars[k].t >= cfg["eod_exit"]:
+            continue
+        px = bars[k].o * (1 + cfg["slippage"])
+        risk = px - s.stop if s.stop > 0 else px * 0.03
+        if s.stop > 0 and s.stop >= bars[k].o:
+            continue  # 다음 봉 시가가 이미 손절가 아래 → 매수 안 함
+        qty = int(min(acct.cash * cfg["risk_per_trade"] / risk, acct.cash / (px * (1 + cfg["fee"]))))
+        if qty <= 0:
+            continue
+        tr = Trade(date, s.code, s.kind, bars[k].t, px, qty, s.stop)
+        ha = heikin_ashi(bars) if s.kind == "ha" else None
+        peak = px
+        exit_px, exit_t, reason = None, "", ""
+        for j in range(k, len(bars)):
+            b = bars[j]
+            if b.t >= cfg["eod_exit"]:
+                exit_px, exit_t, reason = b.o, b.t, "eod"
+                break
+            if s.stop > 0 and b.l <= s.stop:
+                exit_px, exit_t, reason = min(b.o, s.stop), b.t, "stop"
+                break
+            peak = max(peak, b.h)
+            hit = n90_exit(bars, j, px, peak, cfg) if s.kind == "n90" else ha_exit(ha, j)
+            if hit and j + 1 < len(bars):
+                exit_px, exit_t, reason = bars[j + 1].o, bars[j + 1].t, "signal"
+                break
+        if exit_px is None:
+            exit_px, exit_t, reason = bars[-1].c, bars[-1].t, "eod"
+        sell = exit_px * (1 - cfg["slippage"])
+        pnl = qty * (sell * (1 - cfg["fee"] - cfg["tax"]) - px * (1 + cfg["fee"]))
+        tr.exit, tr.exit_t, tr.reason, tr.pnl = sell, exit_t, reason, pnl
+        tr.ret = pnl / (qty * px)
+        acct.cash += pnl
+        acct.trades.append(tr)
+        n_trades += 1
+        stops += reason == "stop"
+        busy_until = exit_t
+
+
+def load_candidates(path: Path) -> dict[str, dict[str, float]]:
+    out: dict[str, dict[str, float]] = {}
+    with path.open() as f:
+        for r in csv.DictReader(f):
+            out.setdefault(r["Date"], {})[r["Code"]] = float(r["prev_close"])
+    return out
+
+
+def run(data_dir: Path, strategy: str, cfg=CFG) -> Account:
+    cands = load_candidates(Path(__file__).resolve().parent / "candidates.csv")
+    acct = Account(cfg["capital"])
+    for ddir in sorted(p for p in data_dir.iterdir() if p.is_dir()):
+        date = ddir.name
+        prev = cands.get(date, {})
+        day = {f.stem: load_bars(f) for f in ddir.glob("*.csv") if f.stem in prev}
+        day = {c: b for c, b in day.items() if len(b) > 30}
+        if day:
+            run_day(date, day, prev, strategy, acct, cfg)
+    return acct
+
+
+def summary(acct: Account, cfg=CFG) -> dict:
+    t = acct.trades
+    wins = [x for x in t if x.pnl > 0]
+    loss = [x for x in t if x.pnl <= 0]
+    eq, peak, mdd = cfg["capital"], cfg["capital"], 0.0
+    for x in t:
+        eq += x.pnl
+        peak = max(peak, eq)
+        mdd = min(mdd, eq / peak - 1)
+    avg_w = sum(x.ret for x in wins) / len(wins) if wins else 0.0
+    avg_l = sum(x.ret for x in loss) / len(loss) if loss else 0.0
+    return {"trades": len(t), "return": acct.cash / cfg["capital"] - 1, "win_rate": len(wins) / len(t) if t else 0.0,
+            "avg_win": avg_w, "avg_loss": avg_l, "payoff": (avg_w / -avg_l) if avg_l else float("nan"), "mdd": mdd}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="data/minutes")
+    ap.add_argument("--strategy", choices=["n90", "ha", "both"], default="both")
+    a = ap.parse_args(argv)
+    acct = run(Path(a.data), a.strategy)
+    s = summary(acct)
+    print({k: round(v, 4) if isinstance(v, float) else v for k, v in s.items()})
+
+
+if __name__ == "__main__":
+    main()
