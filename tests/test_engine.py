@@ -13,7 +13,7 @@ class FakeBroker:
     def __init__(self):
         self.quotes: dict[str, st.Quote] = {}
         self.hist: dict[str, st.DailyHistory] = {}
-        self.index = [100.0 - i for i in range(25)]   # 기본: 코스피 20일선 아래 (50% 진입 + 불타기)
+        self.index = [100.0 + i for i in range(25)]   # 기본: 지수 20일선 위 (매수 가능)
         self.orders = []
         self.holdings: dict[str, int] = {}
 
@@ -83,7 +83,7 @@ def test_full_cycle(tmp_path):
     e.monitor(); assert len(b.orders) == 1
     clock.t = datetime(2026, 12, 7, 15, 40); e.report()
 
-    # 다음 날: 전일 고가 돌파 → 불타기, 그리고 +3.5% 도달 → 절반 익절
+    # 다음 날: 전일 고가 돌파 → 불타기, 그리고 +10% 도달 → 절반 익절
     clock.t = datetime(2026, 12, 8, 8, 0); e.premarket()
     q = b.quotes["000100"]
     q.price = entry_high * 1.01
@@ -91,7 +91,7 @@ def test_full_cycle(tmp_path):
     assert b.orders[1][0] == "buy" and e.s["positions"]["000100"]["add_qty"] == 0
     total = e.s["positions"]["000100"]["qty"]
     assert total > first_qty
-    q.price = e.s["positions"]["000100"]["avg_cost"] * 1.04
+    q.price = e.s["positions"]["000100"]["avg_cost"] * 1.11   # +10% 익절 (D-042)
     clock.t = datetime(2026, 12, 8, 10, 0); e.monitor()
     assert b.orders[2] == ("sell", "000100", total // 2) and e.s["positions"]["000100"]["took1"]
 
@@ -103,14 +103,12 @@ def test_full_cycle(tmp_path):
     assert any("거래 종료" in m for m in n.sent)
 
 
-def test_kospi_strong_enters_full(tmp_path):
+def test_index_weak_no_entry(tmp_path):
     b, e, clock, n = setup(tmp_path)
-    b.index = [100.0 + i for i in range(25)]   # 코스피 20일선 위 → 100% 한 번에 (D-034)
+    b.index = [100.0 - i for i in range(25)]   # 지수 20일선 아래 → 신규 매수 안 함 (D-040)
     e.premarket(); clock.t = datetime(2026, 12, 7, 14, 50); e.scan()
     clock.t = datetime(2026, 12, 7, 15, 12); e.close()
-    pos = e.s["positions"]["000100"]
-    assert pos["add_qty"] == 0 and len(b.orders) == 1
-    assert any("100%" in m for m in n.sent)
+    assert b.orders == [] and e.s["positions"] == {}
 
 
 def test_gap_down_stop(tmp_path):

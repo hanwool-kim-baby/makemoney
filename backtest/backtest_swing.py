@@ -10,18 +10,19 @@ import sys, argparse, math, numpy as np, pandas as pd
 # ---- 매매기준 (모두 초기값, D-014) ----
 CFG = dict(
     capital=1_000_000,
-    max_positions=3, max_weight=1 / 3, risk_per_trade=0.03,  # D-030 등: 1회 손실 3%
-    min_marcap=1000e8, min_avg_amount=100e8, price_min=1_000, price_max=300_000,
+    max_positions=5, max_weight=1 / 5, risk_per_trade=0.03,  # D-048: 5종목·1/5, D-030: 1회 손실 3%
+    min_marcap=1000e8, min_avg_amount=50e8,  # D-048: 평균 거래대금 50억
+    price_min=1_000, price_max=300_000,
     amount_mult=2.0,               # 수급: 당일 거래대금 >= 20일 평균 x2
-    stop_min=0.03, stop_max=0.08,  # 손절폭 3~8% (20일선 기준으로 그 사이에서 결정, D-031)
-    take1=0.035,                   # 1차 익절 +3.5% (3~4%의 중간)
-    index_weak_scale=1.0,          # 지수 20일선 아래여도 평소 물량 (D-033, 이전 0.5)
+    stop_min=0.03, stop_max=0.06,  # 손절폭 3~6% (20일선 기준으로 그 사이에서 결정, D-043)
+    take1=0.10,                    # 1차 익절 +10%에 절반 (D-042)
+    index_weak_scale=0.0,          # 지수 20일선 아래면 신규 매수 안 함 (D-040)
     daily_stop=-0.05, monthly_stop=-0.10, mdd_stop=-0.20,
     fee=0.00015, tax=0.0020, slip=0.001,
     open_filter=True,              # 시가 조건: 시가가 5·20일선 아래
     # ---- 승률 개선 실험용 (None/False = 사용 안 함) ----
-    close_pos_min=0.7,             # 강한 마감: (종가-저가)/(고가-저가) >= 값 (D-024 채택)
-    max_ext=1.15,                  # 과열 제외: 종가/20일선 <= 값 (D-024 채택)
+    close_pos_min=0.8,             # 강한 마감: (종가-저가)/(고가-저가) >= 값 (D-048)
+    max_ext=1.20,                  # 과열 제외: 종가/20일선 <= 값 (D-048)
     first_frac=0.5,                # 1차 진입 비율
     ignore_risk_cap=False,         # True면 1회 손실 2% 상한 대신 종목당 최대 비중만 적용
     day_ret_max=None,              # 신호일 상승률 상한 (예: 0.15)
@@ -30,19 +31,27 @@ CFG = dict(
     entry_mode="close",            # close: 신호일 종가 매수 / nextday: 다음 날 신호일 고가 돌파 시 매수
     rs_min=None,                   # 강한 종목: 20일 수익률 >= 값
     near_high=None,                # 강한 종목: 종가 >= 60일 최고가 x 값
-    min_amount_today=300e8,        # 당일 거래대금 >= 300억 (D-027 채택)
+    min_amount_today=None,         # 당일 거래대금 하한 없음 (D-041, 300억 → 없앰)
     partial_frac=0.5,              # 1차 익절 때 파는 비율
     exit_ma=5,                     # 나머지 청산 기준 이동평균 (5 또는 10)
-    exit_streak=1,                 # 이동평균 아래 N일 연속 마감 시 청산 (D-027: 1일)
+    exit_streak=2,                 # 이동평균 아래 N일 연속 마감 시 청산 (D-042: 2일)
     trail_pct=None,                # 나머지 물량: 보유 중 최고 종가 대비 -값 하락 시 청산
     entry_types=("cross",),        # cross: 5·20일선 장중 돌파 / pullback: 수급 후 눌림목 반등 / highbreak: 20일 고점 장중 돌파
     pb_lookback=10,                # pullback: 최근 N일 안에 수급 급증(거래대금 2배+300억)이 있었어야 함
     take1_atr=None,                # 1차 익절 목표 = max(take1, 값 x 20일 평균 일중변동폭%)
     strong_take1=None,             # 지수 강세(코스피 20일선 위)일 때 1차 익절 목표
-    strong_first_frac=1.0,         # 지수 강세(코스피 20일선 위)일 때 1차 진입 비율 (D-034)
+    strong_first_frac=0.5,         # 강세장도 1차 진입 50% (D-048, D-034 변경)
     partial_on_ma5=True,           # 5일선 이탈 시 1차 일부 매도 사용 여부
     # ---- 긴 과거 기간 검증용 (run_long_backtest.py에서 켬) ----
     tax_by_date=False,             # True면 매도 시점의 실제 증권거래세율(연도별) 적용, False면 tax 고정
+    macd_fast=12, macd_slow=26, macd_signal=9,  # MACD 설정 (사용자 제안 12·26·9)
+    macd_entry=False,              # True면 신호일 MACD > 시그널선인 종목만 매수
+    macd_exit=False,               # True면 보유 중 MACD가 시그널선 아래로 내려간 날 종가 전량 매도
+    vp_window=None,                # 매물대 돌파 불타기: 매물대를 볼 기간(일). None이면 사용 안 함 (D-048로 없앰, 시험값 60)
+    vp_heavy=0.15,                 # (D-044: 15%) 진한 매물대: 20칸 중 한 칸 거래대금 비중 >= 값, "max"면 가장 두꺼운 칸 하나
+    vp_bins=20,
+    vp_vol=2.0,                    # 돌파 날 거래대금 >= 20일 평균 x 값
+    vp_add="within",               # (D-044: within) 추가 물량: half=처음 목표의 50% / full=100% / within=처음 목표 안에서 모자란 만큼
     warn_proxy=False,              # True면 투자경고 지정 요건(5일 +60% 또는 15일 +100%)을 최근 10일 안에 충족한 종목 제외
 )
 
@@ -108,6 +117,10 @@ def prepare(panel, start, end):
         sig &= ~hot.astype(float).rolling(10, min_periods=1).max().astype(bool)
     if CFG["ma60_filter"]:
         sig &= C > C.rolling(60, min_periods=40).mean()
+    macd = C.ewm(span=CFG["macd_fast"], adjust=False).mean() - C.ewm(span=CFG["macd_slow"], adjust=False).mean()
+    macd_sig = macd.ewm(span=CFG["macd_signal"], adjust=False).mean()
+    if CFG["macd_entry"]:
+        sig &= macd > macd_sig
     sig_cross = sig
     spike = universe & (A >= CFG["amount_mult"] * avg_amt) & (A >= (CFG["min_amount_today"] or 0))
     recent_spike = spike.shift(1).rolling(CFG["pb_lookback"], min_periods=1).max().fillna(0).astype(bool)
@@ -131,13 +144,16 @@ def prepare(panel, start, end):
     strength = (A / avg_amt).where(sig)
     atr_pct = ((H - L) / C).rolling(20).mean()
     maX = C.rolling(CFG["exit_ma"]).mean()
-    return dict(atr_pct=atr_pct, maX=maX, C=C, O=O, H=H, L=L, ma5=ma5, ma20=ma20, sig=sig, strength=strength, market=market,
+    return dict(A=A, avg_amt=avg_amt, macd_below=(macd < macd_sig), atr_pct=atr_pct, maX=maX, C=C, O=O, H=H, L=L, ma5=ma5, ma20=ma20, sig=sig, strength=strength, market=market,
                 names=names, CA=P["CorpAction"], dates=C.loc[start:end].index)
 
 
 def run(panel, ks, kq, start, end):
     d = prepare(panel, start, end)
     C, O, H, L, ma5, ma20 = d["C"], d["O"], d["H"], d["L"], d["ma5"], d["ma20"]
+    if CFG["vp_window"]:
+        d["Hv"], d["Lv"], d["Cv"], d["Av"] = H.values, L.values, C.values, d["A"].reindex_like(C).values
+        d["pos_of"] = {k: i for i, k in enumerate(C.index)}; d["col_of"] = {k: j for j, k in enumerate(C.columns)}
     idx_weak = {"KOSPI": ks < ks.rolling(20).mean(), "KOSDAQ": kq < kq.rolling(20).mean()}
     cash = CFG["capital"]; pos = {}; trades = []; equity_curve = []
     peak = cash; halted = False; month_start_eq = cash; cur_month = None; prev_eq = cash
@@ -219,6 +235,32 @@ def run(panel, ks, kq, start, end):
             p["below5_streak"] = p["below5_streak"] + 1 if belowX else 0
             if code in pos and p["below5_streak"] >= CFG["exit_streak"]:
                 sell(code, p["qty"], c, date, f"{CFG['exit_ma']}일선 아래 {CFG['exit_streak']}일 전량"); continue
+            if CFG["vp_window"] and not p.get("vp_done") and p["qty"] > 0:
+                i = d["pos_of"][date]; w = CFG["vp_window"]
+                if i >= w:
+                    j = d["col_of"][code]
+                    hh = d["Hv"][i - w:i, j]; ll = d["Lv"][i - w:i, j]; cc = d["Cv"][i - w:i, j]; aa = d["Av"][i - w:i, j]
+                    ok = ~(np.isnan(hh) | np.isnan(ll) | np.isnan(cc) | np.isnan(aa))
+                    if ok.sum() >= w * 0.8:
+                        lo, hi = np.nanmin(ll[ok]), np.nanmax(hh[ok])
+                        if hi > lo:
+                            edges = np.linspace(lo, hi, CFG["vp_bins"] + 1)
+                            tp = (hh[ok] + ll[ok] + cc[ok]) / 3
+                            b = np.clip(np.searchsorted(edges, tp, side="right") - 1, 0, CFG["vp_bins"] - 1)
+                            share = np.bincount(b, weights=aa[ok], minlength=CFG["vp_bins"]); share = share / share.sum()
+                            heavy = [int(np.argmax(share))] if CFG["vp_heavy"] == "max" else list(np.where(share >= CFG["vp_heavy"])[0])
+                            pc = p["last_close"]
+                            crossed = any(pc <= edges[k + 1] < c for k in heavy)
+                            amt_ok = d["A"].at[date, code] >= CFG["vp_vol"] * d["avg_amt"].at[date, code]
+                            if crossed and amt_ok:
+                                tq = p["tgt_qty"]
+                                add = {"half": round(tq * 0.5), "full": tq, "within": max(0, tq - p["qty"])}[CFG["vp_add"]]
+                                if add > 0 and buy(code, add, c, date, "매물대 돌파 불타기"):
+                                    risk_cap = CFG["risk_per_trade"] * p["eq_at_entry"]
+                                    p["stop"] = max(p["stop"], p["avg_cost"] - risk_cap / p["qty"])
+                                    p["vp_done"] = True
+            if CFG["macd_exit"] and d["macd_below"].at[date, code]:
+                sell(code, p["qty"], c, date, "MACD 데드크로스 전량"); continue
             p["max_close"] = max(p.get("max_close", c), c)
             if CFG["trail_pct"] is not None and p["took1"] and c <= p["max_close"] * (1 - CFG["trail_pct"]):
                 sell(code, p["qty"], c, date, "추적 손절"); continue
@@ -267,7 +309,7 @@ def run(panel, ks, kq, start, end):
                     continue
                 pos[code] = dict(qty=0, avg_cost=0.0, stop=stop, entry_date=date, entry_high=H.at[date, code],
                                  add_qty=total_qty - first, took1=False, below5_streak=0, days=0,
-                                 eq_at_entry=eq, realized=0.0, last_close=c, take1=t1)
+                                 eq_at_entry=eq, realized=0.0, last_close=c, take1=t1, tgt_qty=total_qty)
                 got = buy(code, first, c, date, "신호 매수 50%")
                 if not got:
                     del pos[code]

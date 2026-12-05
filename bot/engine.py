@@ -332,6 +332,9 @@ class Engine:
             except KisError as e:
                 self.block_today(f"매수 전 조회 오류: {e}")
                 return
+            if weak and self.p["index_weak_scale"] <= 0:
+                log.info("진입 안 함 %s: 지수 20일선 아래 (D-040)", code)
+                continue
             stop = st.initial_stop(sig.price, sig.ma20, self.p)
             why = st.entry_block_reason(q, stop, self.p)
             if why:

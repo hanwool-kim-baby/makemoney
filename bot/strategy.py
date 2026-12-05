@@ -9,22 +9,23 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 PARAMS = dict(
-    max_positions=3, max_weight=1 / 3, risk_per_trade=0.03,   # 1회 최대 손실 3% (D-030)
-    min_marcap=1000e8, min_avg_amount=100e8, price_min=1_000, price_max=300_000,
+    max_positions=5, max_weight=1 / 5, risk_per_trade=0.03,   # 5종목·1/5 (D-048), 1회 최대 손실 3% (D-030)
+    min_marcap=1000e8, min_avg_amount=50e8,   # 평균 거래대금 50억 (D-048)
+    price_min=1_000, price_max=300_000,
     amount_mult=2.0,               # 수급: 당일 거래대금 >= 20일 평균 x2
-    stop_min=0.03, stop_max=0.08,  # 손절폭 3~8% (20일선 -1% 를 그 사이로 맞춤, D-031)
-    take1=0.035,                   # 1차 익절 +3.5%
-    index_weak_scale=1.0,          # 지수 20일선 아래여도 평소 물량 (D-033, 이전 0.5)
+    stop_min=0.03, stop_max=0.06,  # 손절폭 3~6% (20일선 -1% 를 그 사이로 맞춤, D-043)
+    take1=0.10,                    # 1차 익절 +10%에 절반 (D-042)
+    index_weak_scale=0.0,          # 해당 시장 지수가 20일선 아래면 신규 매수 안 함 (D-040)
     daily_stop=-0.05, monthly_stop=-0.10, mdd_stop=-0.20,
     fee=0.00015, tax=0.0020,       # 장부 계산용 수수료·세금 (모의투자 실제 비용과 다를 수 있음)
     slip=0.001,                    # 예상 밀림(한 번 주문당). 백테스트 값, 사용자 확인 대기 (open-questions G9)
     max_cost_to_risk=0.30,         # 왕복 비용+밀림이 주당 위험의 30% 넘으면 진입 차단 (D-035)
-    close_pos_min=0.7,             # 강한 마감 (D-024)
-    max_ext=1.15,                  # 과열 제외 (D-024)
+    close_pos_min=0.8,             # 강한 마감: 당일 범위 상단 20% (D-048)
+    max_ext=1.20,                  # 과열 제외: 종가 ≤ 20일선 +20% (D-048)
     first_frac=0.5,                # 코스피 20일선 아래일 때 1차 진입 50% (나머지는 다음 날 불타기)
-    strong_first_frac=1.0,         # 코스피 20일선 위(강세)면 목표 물량 100% 한 번에 (D-034)
-    min_amount_today=300e8,        # 당일 거래대금 300억 이상 (return-experiments 채택)
-    exit_ma=5, exit_streak=1,      # 나머지 물량: 5일선 아래 1일 마감 시 전량 (기존 2일에서 변경)
+    strong_first_frac=0.5,         # 강세장도 첫 진입 50% (D-048, D-034 변경)
+    min_amount_today=0,            # 당일 거래대금 하한 없음 (D-041)
+    exit_ma=5, exit_streak=2,      # 나머지 물량: 5일선 아래 2일 연속 마감 시 전량 (D-042)
     partial_frac=0.5,              # 1차 익절 비율
 )
 

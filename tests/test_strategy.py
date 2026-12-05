@@ -8,9 +8,10 @@ from bot import strategy as st
 
 def test_params_match_backtest():
     """봇과 백테스트의 매매기준 숫자가 같아야 한다 (한쪽만 바꾸는 실수 방지)."""
-    bot_only = {"max_cost_to_risk"}   # 실시간 진입 점검(D-035)에만 쓰는 값
+    bot_only = {"max_cost_to_risk"}
+    assert bt.CFG["min_amount_today"] is None and st.PARAMS["min_amount_today"] == 0   # 둘 다 '하한 없음' (D-041)   # 실시간 진입 점검(D-035)에만 쓰는 값
     for k, v in st.PARAMS.items():
-        if k in bot_only:
+        if k in bot_only or k == "min_amount_today":
             continue
         assert bt.CFG[k] == pytest.approx(v), k
     assert bt.CFG["open_filter"] is True and bt.CFG["entry_mode"] == "close"
@@ -19,6 +20,7 @@ def test_params_match_backtest():
     assert bt.CFG["near_high"] is None and not bt.CFG["ma60_filter"] and bt.CFG["day_ret_max"] is None
     assert bt.CFG["entry_types"] == ("cross",) and bt.CFG["take1_atr"] is None and bt.CFG["strong_take1"] is None
     assert not bt.CFG["warn_proxy"] and not bt.CFG["tax_by_date"]
+    assert bt.CFG["vp_window"] is None and not bt.CFG["macd_entry"] and not bt.CFG["macd_exit"]
 
 
 def make_hist(n=25, base=10_000, amt=200e8):
@@ -40,7 +42,6 @@ def test_signal_positive():
 
 @pytest.mark.parametrize("change", [
     dict(amount=300e8),                      # 거래대금 2배 미만
-    dict(amount300=True),                    # 당일 거래대금 300억 미만 (D-027)
     dict(open=None),                         # 시가가 선 위 (장중 돌파 아님)
     dict(low_close=True),                    # 약한 마감
     dict(tradable=False),                    # 거래정지·경고
@@ -72,21 +73,16 @@ def test_overheat_excluded():
 
 
 def test_stop_and_size():
-    stop = st.initial_stop(10_000, ma20=9_000)          # 20일선 -1% = 8,910 → 8% 상한(D-031) → 9,200
-    assert stop == pytest.approx(9_200)
-    assert st.initial_stop(10_000, ma20=9_400) == pytest.approx(9_306)   # 20일선 -1%
+    assert st.initial_stop(10_000, ma20=9_000) == pytest.approx(9_400)   # 20일선 -1% = 8,910 → 6% 상한(D-043)
+    assert st.initial_stop(10_000, ma20=9_600) == pytest.approx(9_504)   # 20일선 -1%
     assert st.initial_stop(10_000, ma20=9_990) == pytest.approx(9_700)   # 3% 하한
-    # 3% 위험(D-030) → 30,000 / 800 * 10,000 = 375,000, 1/3 상한 333,333 → 33주
-    first, add = st.position_size(10_000, 9_200, equity=1_000_000, index_weak=False)
-    assert first + add == 33 and first in (16, 17)
-    # 위험 기준이 더 작게 잡히는 경우: 손절폭 8%, 위험 30,000 → 37.5만 > 1/3 → 1/3; 손절폭 3%면 1/3 상한
-    f, a_ = st.position_size(10_000, 9_000, equity=3_000_000, index_weak=False)   # 30,000*3/1000*10,000=900,000 < 1,000,000
-    assert f + a_ == 90
-    # 지수 약세여도 평소 물량 (D-033)
-    f2, a2 = st.position_size(10_000, 9_200, equity=1_000_000, index_weak=True)
-    assert f2 + a2 == 33
-    # 코스피 강세면 100% 한 번에 (D-034)
-    assert st.position_size(10_000, 9_200, 1_000_000, False, kospi_strong=True) == (33, 0)
+    # 3% 위험 → 30,000 / 600 * 10,000 = 500,000 > 1/5 상한 200,000 → 20주, 첫 진입 50% (D-048)
+    assert st.position_size(10_000, 9_400, equity=1_000_000, index_weak=False) == (10, 10)
+    # 1/5 상한보다 위험 기준이 작은 경우: 계좌 1,000만, 손절폭 6% → 300,000/600*10,000 = 500만 > 200만 → 200주
+    assert sum(st.position_size(10_000, 9_400, equity=10_000_000, index_weak=False)) == 200
+    # 지수 약세면 매수 안 함 (D-040), 강세장도 50% (D-048)
+    assert st.position_size(10_000, 9_400, 1_000_000, True) == (0, 0)
+    assert st.position_size(10_000, 9_400, 1_000_000, False, kospi_strong=True) == (10, 10)
     assert st.position_size(400_000, 380_000, 1_000_000, False) == (0, 0)
 
 
@@ -104,22 +100,27 @@ def pos(**kw):
 def test_intraday_order():
     assert st.intraday_actions(pos(), 9_400, True)[0].reason.startswith("갭하락")
     assert st.intraday_actions(pos(), 9_500, False)[0].reason == "손절"
-    acts = st.intraday_actions(pos(), 10_400, False)
+    acts = st.intraday_actions(pos(), 11_000, False)          # 전일 고가 돌파 + 평단 +10% (D-042)
     assert [a.kind for a in acts] == ["buy", "sell"]
-    assert st.intraday_actions(pos(days=1), 10_300, False) == []
+    assert [a.kind for a in st.intraday_actions(pos(), 10_400, False)] == ["buy"]
+    assert st.intraday_actions(pos(days=1), 10_900, False) == []
 
 
 def test_close_actions():
     closes = [10_000] * 25
     acts, streak = st.close_actions(pos(), 9_000, closes)
     assert acts[0].reason == "20일선 이탈 전량" and acts[0].qty == 10
-    acts, streak = st.close_actions(pos(), 9_990, [9_000] * 20 + [10_000] * 5)
-    assert [(a.reason, a.qty) for a in acts] == [("5일선 아래 1일 마감 전량", 10)] and streak == 1   # D-027
-    acts, _ = st.close_actions(pos(), 9_990, [9_000] * 20 + [10_000] * 5, exit_streak=2)
-    assert [a.reason for a in acts] == ["5일선 이탈 50%"]
-    acts, streak = st.close_actions(pos(took1=True, below5_streak=1), 9_990, [9_000] * 20 + [10_000] * 5, exit_streak=2)
-    assert acts[0].reason == "5일선 아래 2일 마감 전량" and streak == 2
-    assert st.close_actions(pos(), 10_500, [9_000] * 20 + [10_000] * 5)[0] == []
+    up = [9_000] * 20 + [10_000] * 5
+    # 5일선 첫 이탈: 절반 (D-042 유지)
+    acts, streak = st.close_actions(pos(), 9_990, up)
+    assert [(a.reason, a.qty) for a in acts] == [("5일선 이탈 50%", 5)] and streak == 1
+    # 이미 절반 판 뒤 첫 이탈: 아무것도 안 함
+    acts, streak = st.close_actions(pos(took1=True, qty=5), 9_990, up)
+    assert acts == [] and streak == 1
+    # 2일 연속 → 전량 (D-042)
+    acts, streak = st.close_actions(pos(took1=True, qty=5, below5_streak=1), 9_990, up)
+    assert [(a.reason, a.qty) for a in acts] == [("5일선 아래 2일 마감 전량", 5)] and streak == 2
+    assert st.close_actions(pos(), 10_500, up)[0] == []
 
 
 def test_risk_block():
