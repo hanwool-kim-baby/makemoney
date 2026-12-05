@@ -47,6 +47,7 @@ CFG = {
     "ha_confirm": 2,            # H5 HA 양봉 2개 연속
     "ha_overheat": 0.20,        # H8 전일 대비 +20% 이상이면 매수 안 함
     "ha_stop": True,            # H7 눌림 최저가 이탈 시 손절
+    "bar_minutes": 1,           # H3 봉 단위 (1분봉 기본, 3·5분 비교용)
 }
 
 
@@ -96,6 +97,21 @@ def load_bars(path: Path) -> list[Bar]:
             if b.o > 0 and b.h > 0 and b.l > 0 and b.c > 0 and "090000" <= b.t <= "153000":
                 out.append(b)
     out.sort(key=lambda b: b.t)
+    return out
+
+
+def resample(bars: list[Bar], n: int) -> list[Bar]:
+    """1분봉 → n분봉 (09:00 기준으로 묶음). 시각은 묶음의 마지막 1분봉 시각 = 그 봉이 마감되는 시점."""
+    if n <= 1:
+        return bars
+    groups: dict[int, list[Bar]] = {}
+    for b in bars:
+        m = (int(b.t[:2]) - 9) * 60 + int(b.t[2:4])
+        groups.setdefault(m // n, []).append(b)
+    out = []
+    for k in sorted(groups):
+        g = groups[k]
+        out.append(Bar(g[-1].t, g[0].o, max(x.h for x in g), min(x.l for x in g), g[-1].c, sum(x.v for x in g)))
     return out
 
 
@@ -281,7 +297,7 @@ def run(data_dir: Path, strategy: str, cfg=CFG) -> Account:
         date = ddir.name
         prev = cands.get(date, {})
         day = {f.stem: load_bars(f) for f in ddir.glob("*.csv") if f.stem in prev}
-        day = {c: b for c, b in day.items() if len(b) > 30}
+        day = {c: resample(b, cfg["bar_minutes"]) for c, b in day.items() if len(b) > 30}
         if day:
             run_day(date, day, prev, strategy, acct, cfg)
     return acct
