@@ -1,0 +1,8 @@
+# 봇
+requests>=2.31
+exchange_calendars>=4.5   # 한국거래소 휴장일
+# 백테스트
+pandas>=2.1
+numpy>=1.26
+# 테스트
+pytest>=8

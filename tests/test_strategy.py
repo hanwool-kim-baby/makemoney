@@ -1,0 +1,140 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+import backtest_swing as bt
+from bot import strategy as st
+
+
+def test_params_match_backtest():
+    """봇과 백테스트의 매매기준 숫자가 같아야 한다 (한쪽만 바꾸는 실수 방지)."""
+    for k, v in st.PARAMS.items():
+        assert bt.CFG[k] == pytest.approx(v), k
+    assert bt.CFG["open_filter"] is True and bt.CFG["entry_mode"] == "close"
+
+
+def make_hist(n=25, base=10_000, amt=200e8):
+    closes = [base * (1 + 0.002 * i) for i in range(n)]   # 완만한 상승 → 20일선 상승
+    return st.DailyHistory(closes=closes, amounts=[amt] * n)
+
+
+def good_quote(h):
+    ma5 = (sum(h.closes[-4:]) + h.closes[-1] * 1.03) / 5
+    return st.Quote(code="000100", name="테스트", price=h.closes[-1] * 1.03, open=h.closes[-1] * 0.97,
+                    high=h.closes[-1] * 1.035, low=h.closes[-1] * 0.965, amount=500e8, marcap=5000e8)
+
+
+def test_signal_positive():
+    h = make_hist()
+    sig = st.check_signal(good_quote(h), h)
+    assert sig is not None and sig.strength == pytest.approx(2.5)
+
+
+@pytest.mark.parametrize("change", [
+    dict(amount=300e8),                      # 거래대금 2배 미만
+    dict(open=None),                         # 시가가 선 위 (장중 돌파 아님)
+    dict(low_close=True),                    # 약한 마감
+    dict(tradable=False),                    # 거래정지·경고
+    dict(marcap=500e8),                      # 시총 미달
+])
+def test_signal_negative(change):
+    h = make_hist()
+    q = good_quote(h)
+    if change.get("amount"):
+        q.amount = change["amount"]
+    if "open" in change:
+        q.open = q.price * 0.999
+    if change.get("low_close"):
+        q.high = q.price * 1.2
+    if "tradable" in change:
+        q.tradable = False
+    if change.get("marcap"):
+        q.marcap = change["marcap"]
+    assert st.check_signal(q, h) is None
+
+
+def test_overheat_excluded():
+    h = make_hist()
+    q = good_quote(h)
+    q.price = h.closes[-1] * 1.25; q.high = q.price; q.low = q.open
+    assert st.check_signal(q, h) is None
+
+
+def test_stop_and_size():
+    stop = st.initial_stop(10_000, ma20=9_000)          # 20일선 -1% = 8,910 → 6% 상한 → 9,400
+    assert stop == pytest.approx(9_400)
+    stop2 = st.initial_stop(10_000, ma20=9_990)         # 3% 하한 → 9,700
+    assert stop2 == pytest.approx(9_700)
+    first, add = st.position_size(10_000, 9_400, equity=1_000_000, index_weak=False)
+    # 2% 위험 → 20,000 / 600 * 10,000 = 333,333, 1/3 상한 333,333 → 33주
+    assert first + add == 33 and first in (16, 17)
+    f2, a2 = st.position_size(10_000, 9_400, equity=1_000_000, index_weak=True)
+    assert f2 + a2 == 16
+    assert st.position_size(400_000, 380_000, 1_000_000, False) == (0, 0)
+
+
+def test_stop_after_add_never_lowers():
+    assert st.stop_after_add(9_700, avg_cost=10_100, qty=30, equity_at_entry=1_000_000) == pytest.approx(9_700)
+    assert st.stop_after_add(9_000, avg_cost=10_100, qty=60, equity_at_entry=1_000_000) == pytest.approx(10_100 - 20_000 / 60)
+
+
+def pos(**kw):
+    p = dict(qty=10, avg_cost=10_000, stop=9_500, entry_high=10_200, add_qty=10, took1=False, days=0, below5_streak=0)
+    p.update(kw)
+    return p
+
+
+def test_intraday_order():
+    assert st.intraday_actions(pos(), 9_400, True)[0].reason.startswith("갭하락")
+    assert st.intraday_actions(pos(), 9_500, False)[0].reason == "손절"
+    acts = st.intraday_actions(pos(), 10_400, False)
+    assert [a.kind for a in acts] == ["buy", "sell"]
+    assert st.intraday_actions(pos(days=1), 10_300, False) == []
+
+
+def test_close_actions():
+    closes = [10_000] * 25
+    acts, streak = st.close_actions(pos(), 9_000, closes)
+    assert acts[0].reason == "20일선 이탈 전량" and acts[0].qty == 10
+    acts, streak = st.close_actions(pos(), 9_990, [9_000] * 20 + [10_000] * 5)
+    assert [a.reason for a in acts] == ["5일선 이탈 50%"] and streak == 1
+    acts, streak = st.close_actions(pos(took1=True, below5_streak=1), 9_990, [9_000] * 20 + [10_000] * 5)
+    assert acts[0].reason == "5일선 아래 2일 연속 전량" and streak == 2
+
+
+def test_risk_block():
+    assert st.risk_block(940, 1000, 1000, 1000)[:2] == (True, False)
+    assert st.risk_block(890, 900, 1000, 1000)[:2] == (True, True)
+    assert st.risk_block(790, 800, 790, 1000)[:2] == (True, True)
+    assert st.risk_block(990, 1000, 1000, 1000)[:2] == (False, False)
+
+
+def test_signal_matches_backtest_on_random_data():
+    """같은 데이터에서 봇의 check_signal 과 백테스트의 신호가 같은지 비교."""
+    rng = np.random.default_rng(7)
+    n, k = 80, 40
+    dates = pd.bdate_range("2026-01-01", periods=n)
+    codes = [f"{i:05d}0" for i in range(k)]
+    ret = rng.normal(0.003, 0.03, size=(n, k))
+    C = pd.DataFrame(10_000 * np.exp(np.cumsum(ret, axis=0)), index=dates, columns=codes).round()
+    O = (C.shift(1) * (1 + rng.normal(-0.01, 0.02, size=(n, k)))).fillna(C).round()
+    H = np.maximum(C, O) * (1 + np.abs(rng.normal(0, 0.01, size=(n, k))))
+    L = np.minimum(C, O) * (1 - np.abs(rng.normal(0, 0.01, size=(n, k))))
+    A = pd.DataFrame(rng.uniform(80e8, 600e8, size=(n, k)), index=dates, columns=codes)
+    M = pd.DataFrame(5000e8, index=dates, columns=codes)
+    P = dict(Close=C, Open=O, High=H, Low=L, Amount=A, Marcap=M, Volume=A / C,
+             CorpAction=pd.DataFrame(0.0, index=dates, columns=codes))
+    meta = pd.DataFrame({"Name": ["종목"] * k, "Market": ["KOSPI"] * k}, index=codes)
+    panel = dict(P=P, meta=meta, dept=pd.DataFrame("", index=dates, columns=codes))
+    d = bt.prepare(panel, dates[0], dates[-1])
+    checked = hits = 0
+    for t in range(30, n):
+        for c in codes:
+            h = st.DailyHistory(closes=list(C[c].iloc[:t]), amounts=list(A[c].iloc[:t]))
+            q = st.Quote(code=c, name="", price=C[c].iloc[t], open=O[c].iloc[t], high=H[c].iloc[t],
+                         low=L[c].iloc[t], amount=A[c].iloc[t], marcap=5000e8)
+            mine = st.check_signal(q, h) is not None
+            theirs = bool(d["sig"][c].iloc[t])
+            assert mine == theirs, (dates[t], c)
+            checked += 1; hits += mine
+    assert hits > 0, "신호가 하나도 없으면 비교 의미가 없음"
