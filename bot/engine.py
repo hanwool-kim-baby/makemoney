@@ -325,7 +325,7 @@ class Engine:
             try:
                 q = self.b.quote(code)   # 최신 값으로 다시 확인
                 sig = st.check_signal(q, self.history(code), self.p)
-                if not sig or q.vi:
+                if not sig:
                     continue
                 weak = self._index_weak(c.get("market", "KOSPI"), idx_cache)
                 kospi_strong = not self._index_weak("KOSPI", idx_cache)
@@ -333,6 +333,10 @@ class Engine:
                 self.block_today(f"매수 전 조회 오류: {e}")
                 return
             stop = st.initial_stop(sig.price, sig.ma20, self.p)
+            why = st.entry_block_reason(q, stop, self.p)
+            if why:
+                log.info("진입 차단 %s: %s", code, why)
+                continue
             first, add = st.position_size(sig.price, stop, eq, weak, self.p, kospi_strong=kospi_strong)
             if first * sig.price * (1 + self.p["fee"]) > self.s["cash"]:
                 first = int(self.s["cash"] / (sig.price * (1 + self.p["fee"])))

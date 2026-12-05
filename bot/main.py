@@ -132,6 +132,7 @@ def check(cfg, broker: KisClient):
     print(f"잔고 조회: OK (보유 {len(holdings)}종목, 총평가 {float(summary.get('tot_evlu_amt', 0) or 0):,.0f}원)")
     q = broker.quote("005930")
     print(f"시세 조회: OK (삼성전자 현재가 {q.price:,.0f})")
+    print(f"종목 상태 필드: {'정상 수신' if q.tradable else '없음 또는 차단 상태 → 이대로면 모든 매수가 막힘, 알려 주세요'}")
     print(f"텔레그램: {'설정됨' if cfg.telegram_token and cfg.telegram_chat_id else '미설정 (로그만 남김)'}")
 
 

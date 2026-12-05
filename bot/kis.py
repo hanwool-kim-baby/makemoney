@@ -26,8 +26,10 @@ class KisError(RuntimeError):
         self.code = code
 
 
-# 종목 상태 구분 코드 중 매수 제외: 51 관리종목, 52 투자위험, 53 투자경고, 58 거래정지
-BAD_STAT_CODES = {"51", "52", "53", "58"}
+# 종목 상태 구분 코드 중 매수 제외: 51 관리종목, 52 투자위험, 53 투자경고, 58 거래정지, 59 단기과열 (D-035)
+BAD_STAT_CODES = {"51", "52", "53", "58", "59"}
+# 상태 판단에 꼭 필요한 필드. 하나라도 없으면 '상태를 못 받음'으로 보고 매수 차단 (D-035)
+STATUS_FIELDS = ("iscd_stat_cls_code", "mrkt_warn_cls_code", "temp_stop_yn", "vi_cls_code")
 # 시장경고코드: 02 투자경고, 03 투자위험
 BAD_WARN_CODES = {"02", "03"}
 
@@ -134,9 +136,13 @@ class KisClient:
         body, _ = self._call("GET", "/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
                              {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code})
         o = body.get("output", {})
-        tradable = (o.get("iscd_stat_cls_code", "") not in BAD_STAT_CODES
-                    and o.get("mrkt_warn_cls_code", "00") not in BAD_WARN_CODES
-                    and o.get("temp_stop_yn", "N") != "Y")
+        status_known = all(o.get(f) not in (None, "") for f in STATUS_FIELDS)
+        tradable = (status_known
+                    and o.get("iscd_stat_cls_code") not in BAD_STAT_CODES
+                    and o.get("mrkt_warn_cls_code") not in BAD_WARN_CODES
+                    and o.get("temp_stop_yn") != "Y"
+                    and o.get("short_over_yn", "N") != "Y"     # 단기과열
+                    and o.get("sltr_yn", "N") != "Y")          # 정리매매
         vi = o.get("vi_cls_code", "N") not in ("N", "", "0")
         return Quote(code=code, name=o.get("hts_kor_isnm", code) or code,
                      price=_num(o.get("stck_prpr")), open=_num(o.get("stck_oprc")),

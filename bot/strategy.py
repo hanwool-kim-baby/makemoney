@@ -17,6 +17,8 @@ PARAMS = dict(
     index_weak_scale=1.0,          # 지수 20일선 아래여도 평소 물량 (D-033, 이전 0.5)
     daily_stop=-0.05, monthly_stop=-0.10, mdd_stop=-0.20,
     fee=0.00015, tax=0.0020,       # 장부 계산용 수수료·세금 (모의투자 실제 비용과 다를 수 있음)
+    slip=0.001,                    # 예상 밀림(한 번 주문당). 백테스트 값, 사용자 확인 대기 (open-questions G9)
+    max_cost_to_risk=0.30,         # 왕복 비용+밀림이 주당 위험의 30% 넘으면 진입 차단 (D-035)
     close_pos_min=0.7,             # 강한 마감 (D-024)
     max_ext=1.15,                  # 과열 제외 (D-024)
     first_frac=0.5,                # 코스피 20일선 아래일 때 1차 진입 50% (나머지는 다음 날 불타기)
@@ -97,6 +99,21 @@ def check_signal(q: Quote, h: DailyHistory, p: dict = PARAMS) -> Signal | None:
     if c / ma20 > p["max_ext"]:                              # 과열 제외
         return None
     return Signal(q.code, q.name, c, q.amount / avg_amt, ma5, ma20, hi)
+
+
+def entry_block_reason(q: Quote, stop: float, p: dict = PARAMS) -> str:
+    """진입 전 안전 점검 (D-035). 막아야 하면 이유, 아니면 빈 문자열."""
+    if not q.tradable:
+        return "종목 상태(경고·위험·단기과열·정리매매·거래정지 또는 상태 확인 실패)"
+    if q.vi:
+        return "VI 발동"
+    if q.price <= stop:
+        return "현재가가 손절가 이하"
+    risk = q.price - stop
+    cost = q.price * (2 * p["fee"] + p["tax"] + 2 * p["slip"])   # 매수·매도 왕복
+    if cost > p["max_cost_to_risk"] * risk:
+        return f"비용+밀림 {cost:,.0f}원이 주당 위험 {risk:,.0f}원의 {p['max_cost_to_risk']:.0%} 초과"
+    return ""
 
 
 def initial_stop(price: float, ma20: float, p: dict = PARAMS) -> float:

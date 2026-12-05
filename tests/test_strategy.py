@@ -8,7 +8,10 @@ from bot import strategy as st
 
 def test_params_match_backtest():
     """봇과 백테스트의 매매기준 숫자가 같아야 한다 (한쪽만 바꾸는 실수 방지)."""
+    bot_only = {"max_cost_to_risk"}   # 실시간 진입 점검(D-035)에만 쓰는 값
     for k, v in st.PARAMS.items():
+        if k in bot_only:
+            continue
         assert bt.CFG[k] == pytest.approx(v), k
     assert bt.CFG["open_filter"] is True and bt.CFG["entry_mode"] == "close"
     # 봇이 지원하지 않는 실험용 옵션은 꺼져 있어야 한다
@@ -155,3 +158,16 @@ def test_signal_matches_backtest_on_random_data():
             assert mine == theirs, (dates[t], c)
             checked += 1; hits += mine
     assert hits > 0, "신호가 하나도 없으면 비교 의미가 없음"
+
+
+def test_entry_safety_checks():
+    """D-035 진입 전 안전 점검."""
+    q = st.Quote("000100", "t", price=10_000, open=9_800, high=10_100, low=9_700, amount=500e8)
+    assert st.entry_block_reason(q, 9_500) == ""
+    assert "손절가" in st.entry_block_reason(q, 10_000)
+    # 위험 100원, 왕복 비용+밀림 = 10,000 x (0.03%+0.2%+0.2%) = 43원 → 30원 초과라 차단
+    assert "비용" in st.entry_block_reason(q, 9_900)
+    q.vi = True
+    assert st.entry_block_reason(q, 9_500) == "VI 발동"
+    q.vi, q.tradable = False, False
+    assert "종목 상태" in st.entry_block_reason(q, 9_500)
