@@ -28,6 +28,14 @@ CFG = dict(
     day_ret_min=None,              # 신호일 상승률 하한
     ma60_filter=False,             # 종가 > 60일선
     entry_mode="close",            # close: 신호일 종가 매수 / nextday: 다음 날 신호일 고가 돌파 시 매수
+    rs_min=None,                   # 강한 종목: 20일 수익률 >= 값
+    near_high=None,                # 강한 종목: 종가 >= 60일 최고가 x 값
+    min_amount_today=300e8,        # 당일 거래대금 >= 300억 (D-027 채택)
+    partial_frac=0.5,              # 1차 익절 때 파는 비율
+    exit_ma=5,                     # 나머지 청산 기준 이동평균 (5 또는 10)
+    exit_streak=1,                 # 이동평균 아래 N일 연속 마감 시 청산 (D-027: 1일)
+    trail_pct=None,                # 나머지 물량: 보유 중 최고 종가 대비 -값 하락 시 청산
+    partial_on_ma5=True,           # 5일선 이탈 시 1차 50% 매도 사용 여부
 )
 
 def tick_round(p):
@@ -66,10 +74,17 @@ def prepare(panel, start, end):
         sig &= dret <= CFG["day_ret_max"]
     if CFG["day_ret_min"] is not None:
         sig &= dret >= CFG["day_ret_min"]
+    if CFG["rs_min"] is not None:
+        sig &= (C / C.shift(20) - 1) >= CFG["rs_min"]
+    if CFG["near_high"] is not None:
+        sig &= C >= C.rolling(60, min_periods=40).max() * CFG["near_high"]
+    if CFG["min_amount_today"] is not None:
+        sig &= A >= CFG["min_amount_today"]
     if CFG["ma60_filter"]:
         sig &= C > C.rolling(60, min_periods=40).mean()
     strength = (A / avg_amt).where(sig)
-    return dict(C=C, O=O, H=H, L=L, ma5=ma5, ma20=ma20, sig=sig, strength=strength, market=market,
+    maX = C.rolling(CFG["exit_ma"]).mean()
+    return dict(maX=maX, C=C, O=O, H=H, L=L, ma5=ma5, ma20=ma20, sig=sig, strength=strength, market=market,
                 names=names, CA=P["CorpAction"], dates=C.loc[start:end].index)
 
 
@@ -141,8 +156,8 @@ def run(panel, ks, kq, start, end):
                 p["add_qty"] = 0  # 전일 고가 못 넘으면 50%만 유지
             # 1차 익절
             if not p["took1"] and h >= p["avg_cost"] * (1 + CFG["take1"]) and p["qty"] > 1:
-                q = p["qty"] // 2
-                sell(code, q, max(o, p["avg_cost"] * (1 + CFG["take1"])), date, "1차 익절 +3.5%")
+                q = max(1, int(p["qty"] * CFG["partial_frac"]))
+                sell(code, q, max(o, p["avg_cost"] * (1 + CFG["take1"])), date, f"1차 익절 +{CFG['take1']*100:.1f}%")
                 p["took1"] = True
             # 종가 판단
             if code not in pos:
@@ -150,11 +165,15 @@ def run(panel, ks, kq, start, end):
             if c < ma20.at[date, code]:
                 sell(code, p["qty"], c, date, "20일선 이탈 전량"); continue
             below5 = c < ma5.at[date, code]
-            if below5 and not p["took1"] and p["qty"] > 1:
-                sell(code, p["qty"] // 2, c, date, "5일선 이탈 50%"); p["took1"] = True
-            p["below5_streak"] = p["below5_streak"] + 1 if below5 else 0
-            if code in pos and p["below5_streak"] >= 2:
-                sell(code, p["qty"], c, date, "5일선 아래 2일 연속 전량"); continue
+            if CFG["partial_on_ma5"] and below5 and not p["took1"] and p["qty"] > 1:
+                sell(code, max(1, int(p["qty"] * CFG["partial_frac"])), c, date, "5일선 이탈 일부"); p["took1"] = True
+            belowX = c < d["maX"].at[date, code]
+            p["below5_streak"] = p["below5_streak"] + 1 if belowX else 0
+            if code in pos and p["below5_streak"] >= CFG["exit_streak"]:
+                sell(code, p["qty"], c, date, f"{CFG['exit_ma']}일선 아래 {CFG['exit_streak']}일 전량"); continue
+            p["max_close"] = max(p.get("max_close", c), c)
+            if CFG["trail_pct"] is not None and p["took1"] and c <= p["max_close"] * (1 - CFG["trail_pct"]):
+                sell(code, p["qty"], c, date, "추적 손절"); continue
             p["days"] += 1; p["last_close"] = c
 
         # ---- 평가 & 계좌 한도 ----
@@ -211,7 +230,7 @@ def run(panel, ks, kq, start, end):
 
 
 def summarize(ec, tr, capital):
-    closed = tr.dropna(subset=["trade_pnl"]) if "trade_pnl" in tr else pd.DataFrame()
+    closed = tr.dropna(subset=["trade_pnl"]) if "trade_pnl" in tr else pd.DataFrame({"trade_pnl": []})
     wins = closed[closed.trade_pnl > 0]; losses = closed[closed.trade_pnl <= 0]
     mdd = (ec / ec.cummax() - 1).min()
     return {

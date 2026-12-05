@@ -20,6 +20,9 @@ PARAMS = dict(
     close_pos_min=0.7,             # 강한 마감 (D-024)
     max_ext=1.15,                  # 과열 제외 (D-024)
     first_frac=0.5,                # 1차 진입 50%
+    min_amount_today=300e8,        # 당일 거래대금 300억 이상 (return-experiments 채택)
+    exit_ma=5, exit_streak=1,      # 나머지 물량: 5일선 아래 1일 마감 시 전량 (기존 2일에서 변경)
+    partial_frac=0.5,              # 1차 익절 비율
 )
 
 
@@ -80,7 +83,7 @@ def check_signal(q: Quote, h: DailyHistory, p: dict = PARAMS) -> Signal | None:
         return None
     if avg_amt < p["min_avg_amount"]:
         return None
-    if q.amount < p["amount_mult"] * avg_amt:                 # 수급
+    if q.amount < p["amount_mult"] * avg_amt or q.amount < p["min_amount_today"]:   # 수급
         return None
     if not (ma20 > ma20_prev):                               # 20일선 상승 중 (P1)
         return None
@@ -152,7 +155,8 @@ def intraday_actions(pos: dict, price: float, is_open_check: bool, p: dict = PAR
     return acts
 
 
-def close_actions(pos: dict, price: float, closes_before_today: list[float]) -> tuple[list[Action], int]:
+def close_actions(pos: dict, price: float, closes_before_today: list[float],
+                  exit_streak: int = PARAMS["exit_streak"]) -> tuple[list[Action], int]:
     """장 마감 무렵 판단. (행동 목록, 갱신된 5일선 아래 연속일수) 를 돌려준다."""
     closes = closes_before_today + [price]
     ma5, ma20 = sma(closes, 5), sma(closes, 20)
@@ -161,16 +165,14 @@ def close_actions(pos: dict, price: float, closes_before_today: list[float]) -> 
         return [], pos.get("below5_streak", 0)
     if price < ma20:
         return [Action("sell", qty, "20일선 이탈 전량")], 0
-    acts = []
     below5 = price < ma5
-    remaining = qty
-    if below5 and not pos["took1"] and qty > 1:
-        acts.append(Action("sell", qty // 2, "5일선 이탈 50%"))
-        remaining = qty - qty // 2
     streak = pos.get("below5_streak", 0) + 1 if below5 else 0
-    if streak >= 2 and remaining > 0:
-        acts.append(Action("sell", remaining, "5일선 아래 2일 연속 전량"))
-    return acts, streak
+    if streak >= exit_streak:
+        # 백테스트는 '5일선 이탈 일부' 매도 직후 같은 종가에 나머지를 팔기도 하는데, 결과가 같으므로 한 번에 판다.
+        return [Action("sell", qty, f"5일선 아래 {exit_streak}일 마감 전량")], streak
+    if below5 and not pos["took1"] and qty > 1:
+        return [Action("sell", qty // 2, "5일선 이탈 50%")], streak
+    return [], streak
 
 
 def risk_block(equity: float, prev_close_equity: float, month_start_equity: float, peak: float,

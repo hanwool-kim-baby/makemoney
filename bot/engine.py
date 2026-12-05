@@ -272,7 +272,7 @@ class Engine:
                 pos["add_qty"] = 0   # 다음 날 전일 고가를 못 넘으면 50%만 유지 (D-020)
             if q.vi or not q.tradable:
                 continue
-            acts, streak = st.close_actions(pos, q.price, h.closes)
+            acts, streak = st.close_actions(pos, q.price, h.closes, self.p["exit_streak"])
             pos["below5_streak"] = streak
             for a in acts:
                 pos = self.s["positions"].get(code)

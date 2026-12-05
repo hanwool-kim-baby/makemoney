@@ -11,6 +11,9 @@ def test_params_match_backtest():
     for k, v in st.PARAMS.items():
         assert bt.CFG[k] == pytest.approx(v), k
     assert bt.CFG["open_filter"] is True and bt.CFG["entry_mode"] == "close"
+    # 봇이 지원하지 않는 실험용 옵션은 꺼져 있어야 한다
+    assert bt.CFG["partial_on_ma5"] and bt.CFG["trail_pct"] is None and bt.CFG["rs_min"] is None
+    assert bt.CFG["near_high"] is None and not bt.CFG["ma60_filter"] and bt.CFG["day_ret_max"] is None
 
 
 def make_hist(n=25, base=10_000, amt=200e8):
@@ -32,6 +35,7 @@ def test_signal_positive():
 
 @pytest.mark.parametrize("change", [
     dict(amount=300e8),                      # 거래대금 2배 미만
+    dict(amount300=True),                    # 당일 거래대금 300억 미만 (D-027)
     dict(open=None),                         # 시가가 선 위 (장중 돌파 아님)
     dict(low_close=True),                    # 약한 마감
     dict(tradable=False),                    # 거래정지·경고
@@ -40,6 +44,8 @@ def test_signal_positive():
 def test_signal_negative(change):
     h = make_hist()
     q = good_quote(h)
+    if change.get("amount300"):
+        q.amount = 299e8; h.amounts = [100e8] * len(h.amounts)
     if change.get("amount"):
         q.amount = change["amount"]
     if "open" in change:
@@ -97,9 +103,12 @@ def test_close_actions():
     acts, streak = st.close_actions(pos(), 9_000, closes)
     assert acts[0].reason == "20일선 이탈 전량" and acts[0].qty == 10
     acts, streak = st.close_actions(pos(), 9_990, [9_000] * 20 + [10_000] * 5)
-    assert [a.reason for a in acts] == ["5일선 이탈 50%"] and streak == 1
-    acts, streak = st.close_actions(pos(took1=True, below5_streak=1), 9_990, [9_000] * 20 + [10_000] * 5)
-    assert acts[0].reason == "5일선 아래 2일 연속 전량" and streak == 2
+    assert [(a.reason, a.qty) for a in acts] == [("5일선 아래 1일 마감 전량", 10)] and streak == 1   # D-027
+    acts, _ = st.close_actions(pos(), 9_990, [9_000] * 20 + [10_000] * 5, exit_streak=2)
+    assert [a.reason for a in acts] == ["5일선 이탈 50%"]
+    acts, streak = st.close_actions(pos(took1=True, below5_streak=1), 9_990, [9_000] * 20 + [10_000] * 5, exit_streak=2)
+    assert acts[0].reason == "5일선 아래 2일 마감 전량" and streak == 2
+    assert st.close_actions(pos(), 10_500, [9_000] * 20 + [10_000] * 5)[0] == []
 
 
 def test_risk_block():
