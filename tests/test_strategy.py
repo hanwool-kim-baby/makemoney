@@ -14,6 +14,8 @@ def test_params_match_backtest():
     # 봇이 지원하지 않는 실험용 옵션은 꺼져 있어야 한다
     assert bt.CFG["partial_on_ma5"] and bt.CFG["trail_pct"] is None and bt.CFG["rs_min"] is None
     assert bt.CFG["near_high"] is None and not bt.CFG["ma60_filter"] and bt.CFG["day_ret_max"] is None
+    assert bt.CFG["entry_types"] == ("cross",) and bt.CFG["take1_atr"] is None and bt.CFG["strong_take1"] is None
+    assert not bt.CFG["warn_proxy"] and not bt.CFG["tax_by_date"]
 
 
 def make_hist(n=25, base=10_000, amt=200e8):
@@ -67,21 +69,27 @@ def test_overheat_excluded():
 
 
 def test_stop_and_size():
-    stop = st.initial_stop(10_000, ma20=9_000)          # 20일선 -1% = 8,910 → 6% 상한 → 9,400
-    assert stop == pytest.approx(9_400)
-    stop2 = st.initial_stop(10_000, ma20=9_990)         # 3% 하한 → 9,700
-    assert stop2 == pytest.approx(9_700)
-    first, add = st.position_size(10_000, 9_400, equity=1_000_000, index_weak=False)
-    # 2% 위험 → 20,000 / 600 * 10,000 = 333,333, 1/3 상한 333,333 → 33주
+    stop = st.initial_stop(10_000, ma20=9_000)          # 20일선 -1% = 8,910 → 8% 상한(D-031) → 9,200
+    assert stop == pytest.approx(9_200)
+    assert st.initial_stop(10_000, ma20=9_400) == pytest.approx(9_306)   # 20일선 -1%
+    assert st.initial_stop(10_000, ma20=9_990) == pytest.approx(9_700)   # 3% 하한
+    # 3% 위험(D-030) → 30,000 / 800 * 10,000 = 375,000, 1/3 상한 333,333 → 33주
+    first, add = st.position_size(10_000, 9_200, equity=1_000_000, index_weak=False)
     assert first + add == 33 and first in (16, 17)
-    f2, a2 = st.position_size(10_000, 9_400, equity=1_000_000, index_weak=True)
-    assert f2 + a2 == 16
+    # 위험 기준이 더 작게 잡히는 경우: 손절폭 8%, 위험 30,000 → 37.5만 > 1/3 → 1/3; 손절폭 3%면 1/3 상한
+    f, a_ = st.position_size(10_000, 9_000, equity=3_000_000, index_weak=False)   # 30,000*3/1000*10,000=900,000 < 1,000,000
+    assert f + a_ == 90
+    # 지수 약세여도 평소 물량 (D-033)
+    f2, a2 = st.position_size(10_000, 9_200, equity=1_000_000, index_weak=True)
+    assert f2 + a2 == 33
+    # 코스피 강세면 100% 한 번에 (D-034)
+    assert st.position_size(10_000, 9_200, 1_000_000, False, kospi_strong=True) == (33, 0)
     assert st.position_size(400_000, 380_000, 1_000_000, False) == (0, 0)
 
 
 def test_stop_after_add_never_lowers():
     assert st.stop_after_add(9_700, avg_cost=10_100, qty=30, equity_at_entry=1_000_000) == pytest.approx(9_700)
-    assert st.stop_after_add(9_000, avg_cost=10_100, qty=60, equity_at_entry=1_000_000) == pytest.approx(10_100 - 20_000 / 60)
+    assert st.stop_after_add(9_000, avg_cost=10_100, qty=60, equity_at_entry=1_000_000) == pytest.approx(10_100 - 30_000 / 60)
 
 
 def pos(**kw):

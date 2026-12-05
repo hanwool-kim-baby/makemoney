@@ -13,7 +13,7 @@ class FakeBroker:
     def __init__(self):
         self.quotes: dict[str, st.Quote] = {}
         self.hist: dict[str, st.DailyHistory] = {}
-        self.index = [100.0] * 25
+        self.index = [100.0 - i for i in range(25)]   # 기본: 코스피 20일선 아래 (50% 진입 + 불타기)
         self.orders = []
         self.holdings: dict[str, int] = {}
 
@@ -101,6 +101,16 @@ def test_full_cycle(tmp_path):
     assert "000100" not in e.s["positions"]
     assert b.holdings["000100"] == 0
     assert any("거래 종료" in m for m in n.sent)
+
+
+def test_kospi_strong_enters_full(tmp_path):
+    b, e, clock, n = setup(tmp_path)
+    b.index = [100.0 + i for i in range(25)]   # 코스피 20일선 위 → 100% 한 번에 (D-034)
+    e.premarket(); clock.t = datetime(2026, 12, 7, 14, 50); e.scan()
+    clock.t = datetime(2026, 12, 7, 15, 12); e.close()
+    pos = e.s["positions"]["000100"]
+    assert pos["add_qty"] == 0 and len(b.orders) == 1
+    assert any("100%" in m for m in n.sent)
 
 
 def test_gap_down_stop(tmp_path):

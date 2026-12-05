@@ -10,12 +10,12 @@ import sys, argparse, math, numpy as np, pandas as pd
 # ---- 매매기준 (모두 초기값, D-014) ----
 CFG = dict(
     capital=1_000_000,
-    max_positions=3, max_weight=1 / 3, risk_per_trade=0.02,
+    max_positions=3, max_weight=1 / 3, risk_per_trade=0.03,  # D-030 등: 1회 손실 3%
     min_marcap=1000e8, min_avg_amount=100e8, price_min=1_000, price_max=300_000,
     amount_mult=2.0,               # 수급: 당일 거래대금 >= 20일 평균 x2
-    stop_min=0.03, stop_max=0.06,  # 손절폭 3~6% (20일선 기준으로 그 사이에서 결정)
+    stop_min=0.03, stop_max=0.08,  # 손절폭 3~8% (20일선 기준으로 그 사이에서 결정, D-031)
     take1=0.035,                   # 1차 익절 +3.5% (3~4%의 중간)
-    index_weak_scale=0.5,          # 지수 20일선 아래면 비중 절반
+    index_weak_scale=1.0,          # 지수 20일선 아래여도 평소 물량 (D-033, 이전 0.5)
     daily_stop=-0.05, monthly_stop=-0.10, mdd_stop=-0.20,
     fee=0.00015, tax=0.0020, slip=0.001,
     open_filter=True,              # 시가 조건: 시가가 5·20일선 아래
@@ -35,8 +35,31 @@ CFG = dict(
     exit_ma=5,                     # 나머지 청산 기준 이동평균 (5 또는 10)
     exit_streak=1,                 # 이동평균 아래 N일 연속 마감 시 청산 (D-027: 1일)
     trail_pct=None,                # 나머지 물량: 보유 중 최고 종가 대비 -값 하락 시 청산
-    partial_on_ma5=True,           # 5일선 이탈 시 1차 50% 매도 사용 여부
+    entry_types=("cross",),        # cross: 5·20일선 장중 돌파 / pullback: 수급 후 눌림목 반등 / highbreak: 20일 고점 장중 돌파
+    pb_lookback=10,                # pullback: 최근 N일 안에 수급 급증(거래대금 2배+300억)이 있었어야 함
+    take1_atr=None,                # 1차 익절 목표 = max(take1, 값 x 20일 평균 일중변동폭%)
+    strong_take1=None,             # 지수 강세(코스피 20일선 위)일 때 1차 익절 목표
+    strong_first_frac=1.0,         # 지수 강세(코스피 20일선 위)일 때 1차 진입 비율 (D-034)
+    partial_on_ma5=True,           # 5일선 이탈 시 1차 일부 매도 사용 여부
+    # ---- 긴 과거 기간 검증용 (run_long_backtest.py에서 켬) ----
+    tax_by_date=False,             # True면 매도 시점의 실제 증권거래세율(연도별) 적용, False면 tax 고정
+    warn_proxy=False,              # True면 투자경고 지정 요건(5일 +60% 또는 15일 +100%)을 최근 10일 안에 충족한 종목 제외
 )
+
+# 증권거래세+농특세 합계 (코스피·코스닥 동일), 시작일 기준
+TAX_SCHEDULE = [("1900-01-01", 0.0030), ("2019-06-03", 0.0025), ("2021-01-01", 0.0023),
+                ("2023-01-01", 0.0020), ("2024-01-01", 0.0018), ("2025-01-01", 0.0015), ("2026-01-01", 0.0020)]
+
+
+def tax_rate(date):
+    if not CFG["tax_by_date"]:
+        return CFG["tax"]
+    r = CFG["tax"]
+    for d0, v in TAX_SCHEDULE:
+        if date >= pd.Timestamp(d0):
+            r = v
+    return r
+
 
 def tick_round(p):
     return p  # 단순화: 호가 단위 무시
@@ -80,11 +103,35 @@ def prepare(panel, start, end):
         sig &= C >= C.rolling(60, min_periods=40).max() * CFG["near_high"]
     if CFG["min_amount_today"] is not None:
         sig &= A >= CFG["min_amount_today"]
+    if CFG["warn_proxy"]:
+        hot = ((C / C.shift(5)) >= 1.6) | ((C / C.shift(15)) >= 2.0)
+        sig &= ~hot.astype(float).rolling(10, min_periods=1).max().astype(bool)
     if CFG["ma60_filter"]:
         sig &= C > C.rolling(60, min_periods=40).mean()
+    sig_cross = sig
+    spike = universe & (A >= CFG["amount_mult"] * avg_amt) & (A >= (CFG["min_amount_today"] or 0))
+    recent_spike = spike.shift(1).rolling(CFG["pb_lookback"], min_periods=1).max().fillna(0).astype(bool)
+    cpos = (C - L) / rng
+    sig_pb = (universe & recent_spike & (ma20 > ma20.shift(1)) & (L <= ma5 * 1.01) & (C > O) & (C > ma5)
+              & (C > ma20) & (cpos >= 0.5) & (C / ma20 <= (CFG["max_ext"] or 9)) & (P["Volume"] > 0))
+    hh20 = H.shift(1).rolling(20).max()
+    sig_hb = (universe & (C > hh20) & (O < hh20) & (A >= CFG["amount_mult"] * avg_amt)
+              & (A >= (CFG["min_amount_today"] or 0)) & (ma20 > ma20.shift(1)) & (cpos >= (CFG["close_pos_min"] or 0))
+              & (C / ma20 <= (CFG["max_ext"] or 9) + 0.05) & (P["Volume"] > 0))
+    # 과매도 반등 (역추세, 원칙 P1 완화 실험용): RSI14가 30 아래에서 30 위로 + 양봉
+    dlt = C.diff(); up = dlt.clip(lower=0).rolling(14).mean(); dn = (-dlt.clip(upper=0)).rolling(14).mean()
+    rsi = 100 - 100 / (1 + up / dn)
+    sig_os = universe & (rsi.shift(1) < 30) & (rsi >= 30) & (C > O) & (P["Volume"] > 0)
+    bb_low = ma20 - 2 * C.rolling(20).std()
+    sig_bb = universe & (L <= bb_low) & (C > bb_low) & (C > O) & (cpos >= 0.6) & (P["Volume"] > 0)
+    parts = {"cross": sig_cross, "pullback": sig_pb, "highbreak": sig_hb, "oversold": sig_os, "bbrebound": sig_bb}
+    sig = parts[CFG["entry_types"][0]].copy()
+    for k in CFG["entry_types"][1:]:
+        sig |= parts[k]
     strength = (A / avg_amt).where(sig)
+    atr_pct = ((H - L) / C).rolling(20).mean()
     maX = C.rolling(CFG["exit_ma"]).mean()
-    return dict(maX=maX, C=C, O=O, H=H, L=L, ma5=ma5, ma20=ma20, sig=sig, strength=strength, market=market,
+    return dict(atr_pct=atr_pct, maX=maX, C=C, O=O, H=H, L=L, ma5=ma5, ma20=ma20, sig=sig, strength=strength, market=market,
                 names=names, CA=P["CorpAction"], dates=C.loc[start:end].index)
 
 
@@ -100,8 +147,9 @@ def run(panel, ks, kq, start, end):
         nonlocal cash
         p = pos[code]
         px = price * (1 - CFG["slip"])
-        cash += qty * px * (1 - CFG["fee"] - CFG["tax"])
-        pnl = qty * (px * (1 - CFG["fee"] - CFG["tax"]) - p["avg_cost"])
+        tax = tax_rate(date)
+        cash += qty * px * (1 - CFG["fee"] - tax)
+        pnl = qty * (px * (1 - CFG["fee"] - tax) - p["avg_cost"])
         trades.append(dict(date=date.date(), code=code, name=d["names"][code], side="SELL", qty=qty,
                            price=round(px), reason=reason, pnl=round(pnl)))
         p["qty"] -= qty; p["realized"] += pnl
@@ -155,9 +203,9 @@ def run(panel, ks, kq, start, end):
             elif p["days"] == 0:
                 p["add_qty"] = 0  # 전일 고가 못 넘으면 50%만 유지
             # 1차 익절
-            if not p["took1"] and h >= p["avg_cost"] * (1 + CFG["take1"]) and p["qty"] > 1:
+            if not p["took1"] and h >= p["avg_cost"] * (1 + p["take1"]) and p["qty"] > 1:
                 q = max(1, int(p["qty"] * CFG["partial_frac"]))
-                sell(code, q, max(o, p["avg_cost"] * (1 + CFG["take1"])), date, f"1차 익절 +{CFG['take1']*100:.1f}%")
+                sell(code, q, max(o, p["avg_cost"] * (1 + p["take1"])), date, f"1차 익절 +{p['take1']*100:.1f}%")
                 p["took1"] = True
             # 종가 판단
             if code not in pos:
@@ -207,12 +255,19 @@ def run(panel, ks, kq, start, end):
                 if idx_weak[d["market"][code] if d["market"][code] in idx_weak else "KOSPI"].get(date, False):
                     target_val *= CFG["index_weak_scale"]
                 total_qty = int(target_val / c)
-                first = max(1, round(total_qty * CFG["first_frac"])) if total_qty >= 2 else total_qty
+                strong = not idx_weak["KOSPI"].get(date, True)
+                ff = CFG["strong_first_frac"] if (strong and CFG["strong_first_frac"] is not None) else CFG["first_frac"]
+                first = max(1, round(total_qty * ff)) if total_qty >= 2 else total_qty
+                t1 = CFG["take1"]
+                if CFG["take1_atr"] is not None and not np.isnan(d["atr_pct"].at[date, code]):
+                    t1 = max(t1, CFG["take1_atr"] * d["atr_pct"].at[date, code])
+                if strong and CFG["strong_take1"] is not None:
+                    t1 = max(t1, CFG["strong_take1"])
                 if first < 1:
                     continue
                 pos[code] = dict(qty=0, avg_cost=0.0, stop=stop, entry_date=date, entry_high=H.at[date, code],
                                  add_qty=total_qty - first, took1=False, below5_streak=0, days=0,
-                                 eq_at_entry=eq, realized=0.0, last_close=c)
+                                 eq_at_entry=eq, realized=0.0, last_close=c, take1=t1)
                 got = buy(code, first, c, date, "신호 매수 50%")
                 if not got:
                     del pos[code]

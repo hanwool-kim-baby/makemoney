@@ -310,7 +310,8 @@ class Engine:
         idx = INDEX_CODE.get(market, "0001")
         if idx not in cache:
             closes = self.b.index_closes(idx, self.now())
-            cache[idx] = len(closes) >= 20 and closes[-1] < sum(closes[-20:]) / 20
+            # 지수 자료가 부족하면 약세로 본다 (강세 100% 진입을 하지 않는 쪽이 보수적)
+            cache[idx] = len(closes) < 20 or closes[-1] < sum(closes[-20:]) / 20
         return cache[idx]
 
     def _enter(self, eq: float):
@@ -327,11 +328,12 @@ class Engine:
                 if not sig or q.vi:
                     continue
                 weak = self._index_weak(c.get("market", "KOSPI"), idx_cache)
+                kospi_strong = not self._index_weak("KOSPI", idx_cache)
             except KisError as e:
                 self.block_today(f"매수 전 조회 오류: {e}")
                 return
             stop = st.initial_stop(sig.price, sig.ma20, self.p)
-            first, add = st.position_size(sig.price, stop, eq, weak, self.p)
+            first, add = st.position_size(sig.price, stop, eq, weak, self.p, kospi_strong=kospi_strong)
             if first * sig.price * (1 + self.p["fee"]) > self.s["cash"]:
                 first = int(self.s["cash"] / (sig.price * (1 + self.p["fee"])))
             if first < 1:
@@ -340,12 +342,14 @@ class Engine:
                 name=q.name, qty=0, avg_cost=0.0, stop=stop, entry_date=self.today(), entry_high=q.high,
                 add_qty=add, took1=False, below5_streak=0, days=0, eq_at_entry=eq, realized=0.0,
                 last_price=sig.price, index_weak=weak)
-            got = self.safe_execute("buy", code, first, sig.price, "신호 매수 50%" + (" (지수 약세, 비중 절반)" if weak else ""))
+            label = "신호 매수 100% (코스피 강세)" if add == 0 and kospi_strong else "신호 매수 50%"
+            got = self.safe_execute("buy", code, first, sig.price, label)
             if not got and code in self.s["positions"] and self.s["positions"][code]["qty"] == 0:
                 del self.s["positions"][code]
                 self.save()
             elif got:
-                self.n.send(f"   손절가 {stop:,.0f} / 추가매수 대기 {add}주 (내일 {q.high:,.0f} 돌파 시)")
+                plan = f"추가매수 대기 {add}주 (내일 {q.high:,.0f} 돌파 시)" if add else "추가매수 없음"
+                self.n.send(f"   손절가 {stop:,.0f} / {plan}")
 
     def report(self):
         if not self.dry_run:
