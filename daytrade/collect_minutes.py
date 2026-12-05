@@ -4,6 +4,7 @@
     python -m daytrade.collect_minutes --probe            # 키로 과거 분봉 조회가 되는지 1건만 시험
     python -m daytrade.collect_minutes --days 60          # 최근 60거래일 후보 종목 수집 (이어받기 가능)
     python -m daytrade.collect_minutes --days 60 --min-amount 300   # 거래대금 300억 이상만
+    python -m daytrade.collect_minutes --days 60 --codes 069500 --out data/market   # KODEX 200 (시장 흐름)
 
 - 후보 목록: daytrade/candidates.csv (일봉 기준으로 그날 고가가 전일 대비 +4% 이상이거나
   저가가 시초가 대비 -3% 이하였던 종목, 거래대금 100억 이상). 최근 날짜·거래대금 큰 순.
@@ -80,6 +81,7 @@ def main(argv=None) -> int:
     ap.add_argument("--days", type=int, default=60, help="최근 몇 거래일 후보를 받을지")
     ap.add_argument("--limit", type=int, default=0, help="이번 실행에서 받을 최대 종목-일 수 (0=전부)")
     ap.add_argument("--min-amount", type=int, default=0, help="그날 거래대금 하한(억원). 예: 300")
+    ap.add_argument("--codes", default="", help="지정 종목만 모든 날짜 수집 (예: 069500 = KODEX 200, 시장 흐름 확인용)")
     ap.add_argument("--out", default="data/minutes")
     a = ap.parse_args(argv)
 
@@ -99,7 +101,12 @@ def main(argv=None) -> int:
               f"마지막 {bars[-1]['time'] if bars else '-'})")
         return 0 if len(bars) > 300 else 3
 
-    todo = [(d, c) for d, c in load_candidates(a.days, a.min_amount) if not (out / d / f"{c}.csv").exists()]
+    if a.codes:
+        dates = sorted({d for d, _ in load_candidates(a.days)}, reverse=True)
+        pairs = [(d, c) for d in dates for c in a.codes.split(",")]
+    else:
+        pairs = load_candidates(a.days, a.min_amount)
+    todo = [(d, c) for d, c in pairs if not (out / d / f"{c}.csv").exists()]
     if a.limit:
         todo = todo[:a.limit]
     print(f"받을 종목-일: {len(todo)}개 (이미 받은 것은 건너뜀)")

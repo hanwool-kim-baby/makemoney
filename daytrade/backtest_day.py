@@ -47,6 +47,10 @@ CFG = {
     "ha_confirm": 2,            # H5 HA 양봉 2개 연속
     "ha_overheat": 0.20,        # H8 전일 대비 +20% 이상이면 매수 안 함
     "ha_stop": True,            # H7 눌림 최저가 이탈 시 손절
+    "ha_exit_reds": 1,          # 비교①: HA 음봉 몇 개 연속에 매도 (원문 1)
+    "ha_min_profit": 0.0,       # 비교②: 고가가 매수가 +x% 찍기 전에는 HA 음봉 매도 무시 (0=원문)
+    "n90_stop_buf": 0.0,        # 비교④: 손절가를 x% 더 아래로 (여유)
+    "mkt_drop_skip": None,      # 비교⑤: 신호 시점 KODEX 200 이 전일 종가 대비 x 이하(예 -0.01)면 매수 안 함
     "bar_minutes": 1,           # H3 봉 단위 (1분봉 기본, 3·5분 비교용)
 }
 
@@ -147,7 +151,7 @@ def n90_signals(code: str, bars: list[Bar], cfg=CFG) -> list[Signal]:
         ref = p.h if cfg["n90_ref"] == "prev" else max(x.h for x in bars[max(0, i - 5):i])
         if b.c <= ref:
             continue
-        stop = b.l if cfg["n90_stop"] == "signal_low" else low_so_far
+        stop = (b.l if cfg["n90_stop"] == "signal_low" else low_so_far) * (1 - cfg["n90_stop_buf"])
         out.append(Signal(b.t, code, stop, "n90"))
     return out
 
@@ -208,8 +212,9 @@ def ha_signals(code: str, bars: list[Bar], watch_from: str, prev: float, cfg=CFG
     return out
 
 
-def ha_exit(ha, i: int) -> bool:
-    return ha[i][3] <= ha[i][0]
+def ha_exit(ha, i: int, n: int = 1) -> bool:
+    """최근 n개 HA 봉이 모두 음봉."""
+    return i + 1 >= n and all(ha[j][3] <= ha[j][0] for j in range(i - n + 1, i + 1))
 
 
 # ---------------- 하루 실행 ----------------
@@ -221,7 +226,7 @@ class Account:
 
 
 def run_day(date: str, day: dict[str, list[Bar]], prev_close: dict[str, float], strategy: str,
-            acct: Account, cfg=CFG) -> None:
+            acct: Account, cfg=CFG, mkt: list[tuple[str, float]] | None = None) -> None:
     sigs: list[Signal] = []
     if strategy in ("n90", "both"):
         for c, bars in day.items():
@@ -241,6 +246,10 @@ def run_day(date: str, day: dict[str, list[Bar]], prev_close: dict[str, float], 
             break
         if acct.cash <= start_equity * (1 - cfg["day_loss_limit"]):
             break
+        if cfg["mkt_drop_skip"] is not None and mkt:
+            now = [r for t_, r in mkt if t_ <= s.t]
+            if now and now[-1] <= cfg["mkt_drop_skip"]:
+                continue
         bars = day[s.code]
         k = next((j for j, b in enumerate(bars) if b.t > s.t), None)
         if k is None or bars[k].t >= cfg["eod_exit"]:
@@ -265,7 +274,10 @@ def run_day(date: str, day: dict[str, list[Bar]], prev_close: dict[str, float], 
                 exit_px, exit_t, reason = min(b.o, s.stop), b.t, "stop"
                 break
             peak = max(peak, b.h)
-            hit = n90_exit(bars, j, px, peak, cfg) if s.kind == "n90" else ha_exit(ha, j)
+            if s.kind == "n90":
+                hit = n90_exit(bars, j, px, peak, cfg)
+            else:
+                hit = peak >= px * (1 + cfg["ha_min_profit"]) and ha_exit(ha, j, cfg["ha_exit_reds"])
             if hit and j + 1 < len(bars):
                 exit_px, exit_t, reason = bars[j + 1].o, bars[j + 1].t, "signal"
                 break
@@ -290,16 +302,34 @@ def load_candidates(path: Path) -> dict[str, dict[str, float]]:
     return out
 
 
-def run(data_dir: Path, strategy: str, cfg=CFG) -> Account:
+def load_market(market_dir: Path | None, code: str = "069500") -> dict[str, list[tuple[str, float]]]:
+    """{날짜: [(시각, 전일 종가 대비 등락률)]}. 전날 파일이 있어야 계산됨."""
+    if not market_dir or not market_dir.exists():
+        return {}
+    out, prev_close = {}, None
+    for ddir in sorted(p for p in market_dir.iterdir() if p.is_dir()):
+        f = ddir / f"{code}.csv"
+        if not f.exists():
+            prev_close = None
+            continue
+        bars = load_bars(f)
+        if bars and prev_close:
+            out[ddir.name] = [(b.t, b.c / prev_close - 1) for b in bars]
+        prev_close = bars[-1].c if bars else None
+    return out
+
+
+def run(data_dir: Path, strategy: str, cfg=CFG, market: dict[str, list[tuple[str, float]]] | None = None) -> Account:
     cands = load_candidates(Path(__file__).resolve().parent / "candidates.csv")
     acct = Account(cfg["capital"])
     for ddir in sorted(p for p in data_dir.iterdir() if p.is_dir()):
         date = ddir.name
+        mkt = (market or {}).get(date)
         prev = cands.get(date, {})
         day = {f.stem: load_bars(f) for f in ddir.glob("*.csv") if f.stem in prev}
         day = {c: resample(b, cfg["bar_minutes"]) for c, b in day.items() if len(b) > 30}
         if day:
-            run_day(date, day, prev, strategy, acct, cfg)
+            run_day(date, day, prev, strategy, acct, cfg, mkt)
     return acct
 
 
