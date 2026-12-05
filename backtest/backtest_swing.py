@@ -36,7 +36,25 @@ CFG = dict(
     exit_streak=1,                 # 이동평균 아래 N일 연속 마감 시 청산 (D-027: 1일)
     trail_pct=None,                # 나머지 물량: 보유 중 최고 종가 대비 -값 하락 시 청산
     partial_on_ma5=True,           # 5일선 이탈 시 1차 50% 매도 사용 여부
+    # ---- 긴 과거 기간 검증용 (run_long_backtest.py에서 켬) ----
+    tax_by_date=False,             # True면 매도 시점의 실제 증권거래세율(연도별) 적용, False면 tax 고정
+    warn_proxy=False,              # True면 투자경고 지정 요건(5일 +60% 또는 15일 +100%)을 최근 10일 안에 충족한 종목 제외
 )
+
+# 증권거래세+농특세 합계 (코스피·코스닥 동일), 시작일 기준
+TAX_SCHEDULE = [("1900-01-01", 0.0030), ("2019-06-03", 0.0025), ("2021-01-01", 0.0023),
+                ("2023-01-01", 0.0020), ("2024-01-01", 0.0018), ("2025-01-01", 0.0015), ("2026-01-01", 0.0020)]
+
+
+def tax_rate(date):
+    if not CFG["tax_by_date"]:
+        return CFG["tax"]
+    r = CFG["tax"]
+    for d0, v in TAX_SCHEDULE:
+        if date >= pd.Timestamp(d0):
+            r = v
+    return r
+
 
 def tick_round(p):
     return p  # 단순화: 호가 단위 무시
@@ -80,6 +98,9 @@ def prepare(panel, start, end):
         sig &= C >= C.rolling(60, min_periods=40).max() * CFG["near_high"]
     if CFG["min_amount_today"] is not None:
         sig &= A >= CFG["min_amount_today"]
+    if CFG["warn_proxy"]:
+        hot = ((C / C.shift(5)) >= 1.6) | ((C / C.shift(15)) >= 2.0)
+        sig &= ~hot.astype(float).rolling(10, min_periods=1).max().astype(bool)
     if CFG["ma60_filter"]:
         sig &= C > C.rolling(60, min_periods=40).mean()
     strength = (A / avg_amt).where(sig)
@@ -100,8 +121,9 @@ def run(panel, ks, kq, start, end):
         nonlocal cash
         p = pos[code]
         px = price * (1 - CFG["slip"])
-        cash += qty * px * (1 - CFG["fee"] - CFG["tax"])
-        pnl = qty * (px * (1 - CFG["fee"] - CFG["tax"]) - p["avg_cost"])
+        tax = tax_rate(date)
+        cash += qty * px * (1 - CFG["fee"] - tax)
+        pnl = qty * (px * (1 - CFG["fee"] - tax) - p["avg_cost"])
         trades.append(dict(date=date.date(), code=code, name=d["names"][code], side="SELL", qty=qty,
                            price=round(px), reason=reason, pnl=round(pnl)))
         p["qty"] -= qty; p["realized"] += pnl
