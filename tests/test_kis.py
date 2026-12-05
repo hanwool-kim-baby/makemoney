@@ -90,3 +90,17 @@ def test_get_retries_on_rate_limit(cfg):
         Resp({"rt_cd": "1", "msg_cd": "EGW00201", "msg1": "초당"}, status=500),
         Resp({"rt_cd": "0", "output": {"stck_prpr": "1000"}})]})
     assert KisClient(cfg, session=http).quote("000100").price == 1000
+
+
+@pytest.mark.parametrize("extra", [
+    {"short_over_yn": "Y"}, {"sltr_yn": "Y"}, {"iscd_stat_cls_code": "59"}, {"temp_stop_yn": "Y"},
+    {"vi_cls_code": None},   # 상태를 못 받으면 차단 (D-035)
+])
+def test_status_blocks(cfg, extra):
+    o = {"stck_prpr": "1000", "iscd_stat_cls_code": "55", "mrkt_warn_cls_code": "00", "temp_stop_yn": "N",
+         "vi_cls_code": "N"}
+    o.update(extra)
+    o = {k: v for k, v in o.items() if v is not None}
+    http = FakeHttp({"/oauth2/tokenP": TOKEN, "/uapi/domestic-stock/v1/quotations/inquire-price": Resp(
+        {"rt_cd": "0", "output": o})})
+    assert not KisClient(cfg, session=http).quote("000100").tradable

@@ -9,17 +9,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 PARAMS = dict(
-    max_positions=3, max_weight=1 / 3, risk_per_trade=0.02,
+    max_positions=3, max_weight=1 / 3, risk_per_trade=0.03,   # 1회 최대 손실 3% (D-030)
     min_marcap=1000e8, min_avg_amount=100e8, price_min=1_000, price_max=300_000,
     amount_mult=2.0,               # 수급: 당일 거래대금 >= 20일 평균 x2
-    stop_min=0.03, stop_max=0.06,  # 손절폭 3~6% (20일선 -1% 를 그 사이로 맞춤)
+    stop_min=0.03, stop_max=0.08,  # 손절폭 3~8% (20일선 -1% 를 그 사이로 맞춤, D-031)
     take1=0.035,                   # 1차 익절 +3.5%
-    index_weak_scale=0.5,          # 지수 20일선 아래면 비중 절반 (P1, D-013)
+    index_weak_scale=1.0,          # 지수 20일선 아래여도 평소 물량 (D-033, 이전 0.5)
     daily_stop=-0.05, monthly_stop=-0.10, mdd_stop=-0.20,
     fee=0.00015, tax=0.0020,       # 장부 계산용 수수료·세금 (모의투자 실제 비용과 다를 수 있음)
+    slip=0.001,                    # 예상 밀림(한 번 주문당). 백테스트 값, 사용자 확인 대기 (open-questions G9)
+    max_cost_to_risk=0.30,         # 왕복 비용+밀림이 주당 위험의 30% 넘으면 진입 차단 (D-035)
     close_pos_min=0.7,             # 강한 마감 (D-024)
     max_ext=1.15,                  # 과열 제외 (D-024)
-    first_frac=0.5,                # 1차 진입 50%
+    first_frac=0.5,                # 코스피 20일선 아래일 때 1차 진입 50% (나머지는 다음 날 불타기)
+    strong_first_frac=1.0,         # 코스피 20일선 위(강세)면 목표 물량 100% 한 번에 (D-034)
     min_amount_today=300e8,        # 당일 거래대금 300억 이상 (return-experiments 채택)
     exit_ma=5, exit_streak=1,      # 나머지 물량: 5일선 아래 1일 마감 시 전량 (기존 2일에서 변경)
     partial_frac=0.5,              # 1차 익절 비율
@@ -98,14 +101,33 @@ def check_signal(q: Quote, h: DailyHistory, p: dict = PARAMS) -> Signal | None:
     return Signal(q.code, q.name, c, q.amount / avg_amt, ma5, ma20, hi)
 
 
+def entry_block_reason(q: Quote, stop: float, p: dict = PARAMS) -> str:
+    """진입 전 안전 점검 (D-035). 막아야 하면 이유, 아니면 빈 문자열."""
+    if not q.tradable:
+        return "종목 상태(경고·위험·단기과열·정리매매·거래정지 또는 상태 확인 실패)"
+    if q.vi:
+        return "VI 발동"
+    if q.price <= stop:
+        return "현재가가 손절가 이하"
+    risk = q.price - stop
+    cost = q.price * (2 * p["fee"] + p["tax"] + 2 * p["slip"])   # 매수·매도 왕복
+    if cost > p["max_cost_to_risk"] * risk:
+        return f"비용+밀림 {cost:,.0f}원이 주당 위험 {risk:,.0f}원의 {p['max_cost_to_risk']:.0%} 초과"
+    return ""
+
+
 def initial_stop(price: float, ma20: float, p: dict = PARAMS) -> float:
     """손절가: 20일선 -1% 를 기본으로 하되, 손절폭이 3~6% 사이가 되게 맞춘다."""
     return min(max(ma20 * 0.99, price * (1 - p["stop_max"])), price * (1 - p["stop_min"]))
 
 
 def position_size(price: float, stop: float, equity: float, index_weak: bool,
-                  p: dict = PARAMS) -> tuple[int, int]:
-    """(1차 매수 수량, 추가매수 수량). 손절 시 계좌 손실 2%가 되도록 역산, 종목당 1/3 상한."""
+                  p: dict = PARAMS, kospi_strong: bool = False) -> tuple[int, int]:
+    """(1차 매수 수량, 추가매수 수량). 손절 시 계좌 손실이 risk_per_trade 가 되도록 역산, 종목당 1/3 상한.
+
+    index_weak: 그 종목 시장 지수가 20일선 아래 (index_weak_scale 적용)
+    kospi_strong: 코스피가 20일선 위 → strong_first_frac 로 첫 진입 (D-034)
+    """
     risk_per_share = price - stop
     if risk_per_share <= 0 or price <= 0:
         return 0, 0
@@ -115,13 +137,14 @@ def position_size(price: float, stop: float, equity: float, index_weak: bool,
     total = int(target_val // price)
     if total < 1:
         return 0, 0
-    first = max(1, round(total * p["first_frac"])) if total >= 2 else total
+    ff = p["strong_first_frac"] if kospi_strong and p.get("strong_first_frac") is not None else p["first_frac"]
+    first = max(1, round(total * ff)) if total >= 2 else total
     return first, total - first
 
 
 def stop_after_add(stop: float, avg_cost: float, qty: int, equity_at_entry: float,
                    p: dict = PARAMS) -> float:
-    """추가매수 후 손절가: 전체 물량 기준 손실이 2%를 넘지 않게 올린다 (내리지는 않음)."""
+    """추가매수 후 손절가: 전체 물량 기준 손실이 risk_per_trade 를 넘지 않게 올린다 (내리지는 않음)."""
     if qty <= 0:
         return stop
     return max(stop, avg_cost - p["risk_per_trade"] * equity_at_entry / qty)

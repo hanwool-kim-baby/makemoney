@@ -8,12 +8,17 @@ from bot import strategy as st
 
 def test_params_match_backtest():
     """봇과 백테스트의 매매기준 숫자가 같아야 한다 (한쪽만 바꾸는 실수 방지)."""
+    bot_only = {"max_cost_to_risk"}   # 실시간 진입 점검(D-035)에만 쓰는 값
     for k, v in st.PARAMS.items():
+        if k in bot_only:
+            continue
         assert bt.CFG[k] == pytest.approx(v), k
     assert bt.CFG["open_filter"] is True and bt.CFG["entry_mode"] == "close"
     # 봇이 지원하지 않는 실험용 옵션은 꺼져 있어야 한다
     assert bt.CFG["partial_on_ma5"] and bt.CFG["trail_pct"] is None and bt.CFG["rs_min"] is None
     assert bt.CFG["near_high"] is None and not bt.CFG["ma60_filter"] and bt.CFG["day_ret_max"] is None
+    assert bt.CFG["entry_types"] == ("cross",) and bt.CFG["take1_atr"] is None and bt.CFG["strong_take1"] is None
+    assert not bt.CFG["warn_proxy"] and not bt.CFG["tax_by_date"]
 
 
 def make_hist(n=25, base=10_000, amt=200e8):
@@ -67,21 +72,27 @@ def test_overheat_excluded():
 
 
 def test_stop_and_size():
-    stop = st.initial_stop(10_000, ma20=9_000)          # 20일선 -1% = 8,910 → 6% 상한 → 9,400
-    assert stop == pytest.approx(9_400)
-    stop2 = st.initial_stop(10_000, ma20=9_990)         # 3% 하한 → 9,700
-    assert stop2 == pytest.approx(9_700)
-    first, add = st.position_size(10_000, 9_400, equity=1_000_000, index_weak=False)
-    # 2% 위험 → 20,000 / 600 * 10,000 = 333,333, 1/3 상한 333,333 → 33주
+    stop = st.initial_stop(10_000, ma20=9_000)          # 20일선 -1% = 8,910 → 8% 상한(D-031) → 9,200
+    assert stop == pytest.approx(9_200)
+    assert st.initial_stop(10_000, ma20=9_400) == pytest.approx(9_306)   # 20일선 -1%
+    assert st.initial_stop(10_000, ma20=9_990) == pytest.approx(9_700)   # 3% 하한
+    # 3% 위험(D-030) → 30,000 / 800 * 10,000 = 375,000, 1/3 상한 333,333 → 33주
+    first, add = st.position_size(10_000, 9_200, equity=1_000_000, index_weak=False)
     assert first + add == 33 and first in (16, 17)
-    f2, a2 = st.position_size(10_000, 9_400, equity=1_000_000, index_weak=True)
-    assert f2 + a2 == 16
+    # 위험 기준이 더 작게 잡히는 경우: 손절폭 8%, 위험 30,000 → 37.5만 > 1/3 → 1/3; 손절폭 3%면 1/3 상한
+    f, a_ = st.position_size(10_000, 9_000, equity=3_000_000, index_weak=False)   # 30,000*3/1000*10,000=900,000 < 1,000,000
+    assert f + a_ == 90
+    # 지수 약세여도 평소 물량 (D-033)
+    f2, a2 = st.position_size(10_000, 9_200, equity=1_000_000, index_weak=True)
+    assert f2 + a2 == 33
+    # 코스피 강세면 100% 한 번에 (D-034)
+    assert st.position_size(10_000, 9_200, 1_000_000, False, kospi_strong=True) == (33, 0)
     assert st.position_size(400_000, 380_000, 1_000_000, False) == (0, 0)
 
 
 def test_stop_after_add_never_lowers():
     assert st.stop_after_add(9_700, avg_cost=10_100, qty=30, equity_at_entry=1_000_000) == pytest.approx(9_700)
-    assert st.stop_after_add(9_000, avg_cost=10_100, qty=60, equity_at_entry=1_000_000) == pytest.approx(10_100 - 20_000 / 60)
+    assert st.stop_after_add(9_000, avg_cost=10_100, qty=60, equity_at_entry=1_000_000) == pytest.approx(10_100 - 30_000 / 60)
 
 
 def pos(**kw):
@@ -147,3 +158,16 @@ def test_signal_matches_backtest_on_random_data():
             assert mine == theirs, (dates[t], c)
             checked += 1; hits += mine
     assert hits > 0, "신호가 하나도 없으면 비교 의미가 없음"
+
+
+def test_entry_safety_checks():
+    """D-035 진입 전 안전 점검."""
+    q = st.Quote("000100", "t", price=10_000, open=9_800, high=10_100, low=9_700, amount=500e8)
+    assert st.entry_block_reason(q, 9_500) == ""
+    assert "손절가" in st.entry_block_reason(q, 10_000)
+    # 위험 100원, 왕복 비용+밀림 = 10,000 x (0.03%+0.2%+0.2%) = 43원 → 30원 초과라 차단
+    assert "비용" in st.entry_block_reason(q, 9_900)
+    q.vi = True
+    assert st.entry_block_reason(q, 9_500) == "VI 발동"
+    q.vi, q.tradable = False, False
+    assert "종목 상태" in st.entry_block_reason(q, 9_500)
