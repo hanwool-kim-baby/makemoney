@@ -3,7 +3,7 @@
 사용 (저장소 폴더에서, .env 에 KIS 키가 있어야 함):
     python -m daytrade.collect_minutes --probe            # 키로 과거 분봉 조회가 되는지 1건만 시험
     python -m daytrade.collect_minutes --days 60          # 최근 60거래일 후보 종목 수집 (이어받기 가능)
-    python -m daytrade.collect_minutes --days 60 --limit 500
+    python -m daytrade.collect_minutes --days 60 --min-amount 300   # 거래대금 300억 이상만
 
 - 후보 목록: daytrade/candidates.csv (일봉 기준으로 그날 고가가 전일 대비 +4% 이상이거나
   저가가 시초가 대비 -3% 이하였던 종목, 거래대금 100억 이상). 최근 날짜·거래대금 큰 순.
@@ -65,12 +65,13 @@ def save(path: Path, bars: list[dict]) -> None:
     tmp.replace(path)
 
 
-def load_candidates(days: int) -> list[tuple[str, str]]:
+def load_candidates(days: int, min_amount_eok: int = 0) -> list[tuple[str, str]]:
     with (HERE / "candidates.csv").open() as f:
         rows = list(csv.DictReader(f))
     dates = sorted({r["Date"] for r in rows}, reverse=True)[:days]
     keep = set(dates)
-    return [(r["Date"], r["Code"]) for r in rows if r["Date"] in keep]
+    return [(r["Date"], r["Code"]) for r in rows
+            if r["Date"] in keep and int(r["amount_eok"]) >= min_amount_eok]
 
 
 def main(argv=None) -> int:
@@ -78,6 +79,7 @@ def main(argv=None) -> int:
     ap.add_argument("--probe", action="store_true", help="1건만 받아서 조회 가능 여부 확인")
     ap.add_argument("--days", type=int, default=60, help="최근 몇 거래일 후보를 받을지")
     ap.add_argument("--limit", type=int, default=0, help="이번 실행에서 받을 최대 종목-일 수 (0=전부)")
+    ap.add_argument("--min-amount", type=int, default=0, help="그날 거래대금 하한(억원). 예: 300")
     ap.add_argument("--out", default="data/minutes")
     a = ap.parse_args(argv)
 
@@ -97,7 +99,7 @@ def main(argv=None) -> int:
               f"마지막 {bars[-1]['time'] if bars else '-'})")
         return 0 if len(bars) > 300 else 3
 
-    todo = [(d, c) for d, c in load_candidates(a.days) if not (out / d / f"{c}.csv").exists()]
+    todo = [(d, c) for d, c in load_candidates(a.days, a.min_amount) if not (out / d / f"{c}.csv").exists()]
     if a.limit:
         todo = todo[:a.limit]
     print(f"받을 종목-일: {len(todo)}개 (이미 받은 것은 건너뜀)")
