@@ -21,6 +21,8 @@ import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import strategies2 as S2
+
 CFG = {
     # 공통 (D-036, D-038)
     "capital": 1_000_000,       # C2 단타 별도 100만원
@@ -51,6 +53,18 @@ CFG = {
     "ha_min_profit": 0.0,       # 비교②: 고가가 매수가 +x% 찍기 전에는 HA 음봉 매도 무시 (0=원문)
     "n90_stop_buf": 0.0,        # 비교④: 손절가를 x% 더 아래로 (여유)
     "mkt_drop_skip": None,      # 비교⑤: 신호 시점 KODEX 200 이 전일 종가 대비 x 이하(예 -0.01)면 매수 안 함
+    # 종목 선별 조건 후보 (2026-12-06 조건 추가 연구, 모두 비교용 · None=사용 안 함)
+    # 미래 정보 차단: 후보 목록이 "그날 하루 결과(거래대금 300억↑, +4% 또는 시초가 -3%)"로 뽑혔기 때문에,
+    # 신호 시점까지 그 조건을 이미 만족한 종목만 매수 (True 권장, 2026-12-06 추가)
+    "causal": True,
+    "causal_amount": 3e10,
+    "f_vol_mult": None,         # 신호봉 거래량 ≥ 직전 20봉 평균의 x배
+    "f_vwap": False,            # 신호봉 종가가 당일 VWAP(거래량 가중 평균가) 위
+    "f_prev_ret_min": None,     # 전일 등락률(%) ≥ x
+    "f_start": None,            # 이 시각 이후 신호만 (예 "093000")
+    "f_gap_min": None,          # 시가 갭(시가/전일종가-1) ≥ x
+    "f_gap_max": None,          # 시가 갭 ≤ x
+    **S2.ORB_VWAP_EMA_CFG,
     "bar_minutes": 1,           # H3 봉 단위 (1분봉 기본, 3·5분 비교용)
 }
 
@@ -71,6 +85,7 @@ class Signal:
     code: str
     stop: float
     kind: str
+    meta: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -225,8 +240,46 @@ class Account:
     trades: list[Trade] = field(default_factory=list)
 
 
+def passes_filters(s: Signal, bars: list[Bar], prev: float | None, info: dict, cfg=CFG) -> bool:
+    i = next((j for j, b in enumerate(bars) if b.t == s.t), None)
+    if i is None:
+        return False
+    b = bars[i]
+    if cfg.get("causal") and prev:
+        upto = bars[:i + 1]
+        value = sum((x.h + x.l + x.c) / 3 * x.v for x in upto)
+        hi, lo = max(x.h for x in upto), min(x.l for x in upto)
+        qualified = hi >= prev * 1.04 or lo <= bars[0].o * 0.97
+        if value < cfg["causal_amount"] or not qualified:
+            return False
+    if cfg["f_start"] and s.t < cfg["f_start"]:
+        return False
+    if cfg["f_vol_mult"]:
+        past = [x.v for x in bars[max(0, i - 20):i]]
+        if not past or b.v < cfg["f_vol_mult"] * (sum(past) / len(past)):
+            return False
+    if cfg["f_vwap"]:
+        pv = sum((x.h + x.l + x.c) / 3 * x.v for x in bars[:i + 1])
+        vv = sum(x.v for x in bars[:i + 1])
+        if vv <= 0 or b.c <= pv / vv:
+            return False
+    if cfg["f_prev_ret_min"] is not None:
+        r = info.get("prev_ret")
+        if r is None or r != r or r < cfg["f_prev_ret_min"]:
+            return False
+    if (cfg["f_gap_min"] is not None or cfg["f_gap_max"] is not None) and prev:
+        gap = bars[0].o / prev - 1
+        if cfg["f_gap_min"] is not None and gap < cfg["f_gap_min"]:
+            return False
+        if cfg["f_gap_max"] is not None and gap > cfg["f_gap_max"]:
+            return False
+    return True
+
+
 def run_day(date: str, day: dict[str, list[Bar]], prev_close: dict[str, float], strategy: str,
-            acct: Account, cfg=CFG, mkt: list[tuple[str, float]] | None = None) -> None:
+            acct: Account, cfg=CFG, mkt: list[tuple[str, float]] | None = None,
+            info: dict[str, dict] | None = None) -> None:
+    info = info or {}
     sigs: list[Signal] = []
     if strategy in ("n90", "both"):
         for c, bars in day.items():
@@ -235,6 +288,15 @@ def run_day(date: str, day: dict[str, list[Bar]], prev_close: dict[str, float], 
         first = ha_watch_times(day, prev_close, cfg)
         for c, t in first.items():
             sigs += ha_signals(c, day[c], t, prev_close[c], cfg)
+    for c, bars in day.items():
+        if strategy == "orb":
+            sigs += S2.orb_signals(c, bars, cfg, Signal)
+        elif strategy == "vb":
+            sigs += S2.vb_signals(c, bars, info.get(c, {}), cfg, Signal)
+        elif strategy == "vwap":
+            sigs += S2.vwap_signals(c, bars, prev_close.get(c), cfg, Signal)
+        elif strategy == "ema":
+            sigs += S2.ema_signals(c, bars, cfg, Signal)
     sigs.sort(key=lambda s: (s.t, s.code))
     start_equity = acct.cash
     stops = n_trades = 0
@@ -246,6 +308,8 @@ def run_day(date: str, day: dict[str, list[Bar]], prev_close: dict[str, float], 
             break
         if acct.cash <= start_equity * (1 - cfg["day_loss_limit"]):
             break
+        if not passes_filters(s, day[s.code], prev_close.get(s.code), info.get(s.code, {}), cfg):
+            continue
         if cfg["mkt_drop_skip"] is not None and mkt:
             now = [r for t_, r in mkt if t_ <= s.t]
             if now and now[-1] <= cfg["mkt_drop_skip"]:
@@ -255,14 +319,16 @@ def run_day(date: str, day: dict[str, list[Bar]], prev_close: dict[str, float], 
         if k is None or bars[k].t >= cfg["eod_exit"]:
             continue
         px = bars[k].o * (1 + cfg["slippage"])
-        risk = px - s.stop if s.stop > 0 else px * 0.03
+        risk = px - s.stop  # 손절 없는 신호(변동성 돌파 원래 방식)는 계좌 100% 투입
         if s.stop > 0 and s.stop >= bars[k].o:
             continue  # 다음 봉 시가가 이미 손절가 아래 → 매수 안 함
-        qty = int(min(acct.cash * cfg["risk_per_trade"] / risk, acct.cash / (px * (1 + cfg["fee"]))))
+        cap_qty = acct.cash / (px * (1 + cfg["fee"]))
+        qty = int(min(acct.cash * cfg["risk_per_trade"] / risk, cap_qty) if s.stop > 0 else cap_qty)
         if qty <= 0:
             continue
         tr = Trade(date, s.code, s.kind, bars[k].t, px, qty, s.stop)
         ha = heikin_ashi(bars) if s.kind == "ha" else None
+        cache: dict = {}
         peak = px
         exit_px, exit_t, reason = None, "", ""
         for j in range(k, len(bars)):
@@ -276,6 +342,8 @@ def run_day(date: str, day: dict[str, list[Bar]], prev_close: dict[str, float], 
             peak = max(peak, b.h)
             if s.kind == "n90":
                 hit = n90_exit(bars, j, px, peak, cfg)
+            elif s.kind in ("orb", "vb", "vwap", "ema"):
+                hit = S2.exit_hit(s.kind, bars, j, px, s.stop, cfg, cache)
             else:
                 hit = peak >= px * (1 + cfg["ha_min_profit"]) and ha_exit(ha, j, cfg["ha_exit_reds"])
             if hit and j + 1 < len(bars):
@@ -302,6 +370,24 @@ def load_candidates(path: Path) -> dict[str, dict[str, float]]:
     return out
 
 
+def load_info(path: Path) -> dict[str, dict[str, dict]]:
+    out: dict[str, dict[str, dict]] = {}
+    with path.open() as f:
+        for r in csv.DictReader(f):
+            try:
+                pr = float(r.get("prev_ret") or "nan")
+            except ValueError:
+                pr = float("nan")
+            def f(k):
+                try:
+                    return float(r.get(k) or "nan")
+                except ValueError:
+                    return float("nan")
+            out.setdefault(r["Date"], {})[r["Code"]] = {"prev_ret": pr, "prev_high": f("prev_high"),
+                                                         "prev_low": f("prev_low")}
+    return out
+
+
 def load_market(market_dir: Path | None, code: str = "069500") -> dict[str, list[tuple[str, float]]]:
     """{날짜: [(시각, 전일 종가 대비 등락률)]}. 전날 파일이 있어야 계산됨."""
     if not market_dir or not market_dir.exists():
@@ -321,6 +407,7 @@ def load_market(market_dir: Path | None, code: str = "069500") -> dict[str, list
 
 def run(data_dir: Path, strategy: str, cfg=CFG, market: dict[str, list[tuple[str, float]]] | None = None) -> Account:
     cands = load_candidates(Path(__file__).resolve().parent / "candidates.csv")
+    infos = load_info(Path(__file__).resolve().parent / "candidates.csv")
     acct = Account(cfg["capital"])
     for ddir in sorted(p for p in data_dir.iterdir() if p.is_dir()):
         date = ddir.name
@@ -329,7 +416,7 @@ def run(data_dir: Path, strategy: str, cfg=CFG, market: dict[str, list[tuple[str
         day = {f.stem: load_bars(f) for f in ddir.glob("*.csv") if f.stem in prev}
         day = {c: resample(b, cfg["bar_minutes"]) for c, b in day.items() if len(b) > 30}
         if day:
-            run_day(date, day, prev, strategy, acct, cfg, mkt)
+            run_day(date, day, prev, strategy, acct, cfg, mkt, infos.get(date, {}))
     return acct
 
 
@@ -351,7 +438,7 @@ def summary(acct: Account, cfg=CFG) -> dict:
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data/minutes")
-    ap.add_argument("--strategy", choices=["n90", "ha", "both"], default="both")
+    ap.add_argument("--strategy", choices=["n90", "ha", "both", "orb", "vb", "vwap", "ema"], default="both")
     a = ap.parse_args(argv)
     acct = run(Path(a.data), a.strategy)
     s = summary(acct)

@@ -42,7 +42,7 @@ def test_run_day_stop_loss_and_costs():
     bars = [Bar(t(0), 100, 100, 99, 99, 1), Bar(t(1), 99, 99, 94, 94.5, 1), Bar(t(2), 94.5, 95, 94, 94.6, 1),
             Bar(t(3), 94.6, 96.2, 94.5, 96.0, 1), Bar(t(4), 96, 96.1, 93, 93.5, 1)] + flat(400, 93.5, 5)
     acct = Account(1_000_000)
-    run_day("20261204", {"A": bars}, {"A": 100}, "n90", acct, CFG)
+    run_day("20261204", {"A": bars}, {"A": 100}, "n90", acct, {**CFG, "causal": False})
     tr = acct.trades[0]
     assert tr.reason == "stop" and tr.pnl < 0
     assert abs(tr.pnl) <= 1_000_000 * CFG["risk_per_trade"] * 1.3   # 손절 시 손실 ≈ 1% (+비용)
