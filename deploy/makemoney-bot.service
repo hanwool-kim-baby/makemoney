@@ -1,0 +1,20 @@
+# systemd 서비스 예시. 서버에서:
+#   sudo cp deploy/makemoney-bot.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now makemoney-bot
+# 사용자 이름과 경로(/home/ubuntu/makemoney)는 서버에 맞게 바꾸세요.
+[Unit]
+Description=makemoney KIS paper-trading bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/makemoney
+ExecStart=/home/ubuntu/makemoney/.venv/bin/python -m bot run
+Restart=on-failure
+RestartSec=30
+Environment=TZ=Asia/Seoul
+
+[Install]
+WantedBy=multi-user.target
