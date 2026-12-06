@@ -12,7 +12,7 @@ rng=(H-L); R1=rng.shift(1); R5=rng.rolling(5).mean().shift(1)
 ma5=C.rolling(5).mean().shift(1)
 hot=((C/C.shift(5))>=1.6)|((C/C.shift(15))>=2.0)
 hot=hot.astype(float).rolling(10,min_periods=1).max().shift(1).fillna(0).astype(bool)
-base=(pc>=1000)&(pc<=300000)&(V.shift(1)>0)&~P['Bad'].shift(1,fill_value=False)&~P['Bad']&(O>0)
+base=(pc>=1000)&(V.shift(1)>0)&~P['Bad'].shift(1,fill_value=False)&~P['Bad']&(O>0)
 base&=((O/pc)>=0.7)&((O/pc)<=1.3)&~hot
 base.loc[:,~isc]=False
 trend=pc>ma5
