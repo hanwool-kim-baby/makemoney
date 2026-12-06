@@ -2,6 +2,8 @@
 .env
 *.env
 !.env.example
+.env.*
+!.env.collect.example
 # 봇 실행 데이터 (토큰·장부·로그·스냅샷)
 data/
 __pycache__/

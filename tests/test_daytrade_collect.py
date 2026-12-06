@@ -30,3 +30,13 @@ def test_fetch_day_pages_full_session():
     assert len(bars) == len(k.mins)
     assert bars[0]["time"] == "090000" and bars[-1]["time"] == "153000"
     assert k.calls <= 5
+
+
+def test_collect_window_avoids_swing_bot_hours():
+    from datetime import datetime
+    from daytrade.collect_minutes import allowed
+    assert not allowed(datetime(2026, 12, 7, 7, 30))   # 월 07:30 금지
+    assert not allowed(datetime(2026, 12, 7, 15, 59))
+    assert allowed(datetime(2026, 12, 7, 16, 0))
+    assert allowed(datetime(2026, 12, 8, 7, 29))
+    assert allowed(datetime(2026, 12, 12, 11, 0))      # 토요일

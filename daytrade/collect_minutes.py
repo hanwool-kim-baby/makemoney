@@ -17,7 +17,12 @@ from __future__ import annotations
 import argparse
 import csv
 import sys
+import os
+import queue
+import threading
 import time
+from datetime import datetime, timedelta
+from datetime import time as dtime
 from pathlib import Path
 
 from bot.config import load_config
@@ -27,6 +32,18 @@ PATH = "/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice"
 TR_ID = "FHKST03010230"
 FIELDS = ["time", "open", "high", "low", "close", "volume", "amount"]
 HERE = Path(__file__).resolve().parent
+
+
+class ReadOnlyKis(KisClient):
+    """수집 전용: 시세 조회(GET /quotations/)만 허용. 주문·계좌 조회는 코드 단계에서 막는다 (실전 키 안전장치)."""
+
+    def _call(self, method, path, tr_id, params, tr_cont="", retries=3):
+        if method != "GET" or "/quotations/" not in path:
+            raise RuntimeError(f"수집기는 시세 조회만 합니다: {method} {path}")
+        return super()._call(method, path, tr_id, params, tr_cont, retries)
+
+    def order_market(self, *a, **k):  # noqa: D401
+        raise RuntimeError("수집기에서는 주문할 수 없습니다.")
 
 
 def fetch_day(kis: KisClient, code: str, date: str) -> list[dict]:
@@ -57,6 +74,27 @@ def fetch_day(kis: KisClient, code: str, date: str) -> list[dict]:
     return [bars[t] for t in sorted(bars)]
 
 
+# 스윙 봇이 같은 앱키(초당 2건 한도)를 쓰므로 평일 07:30~16:00 에는 수집하지 않는다.
+# (스윙 봇: 08:00 장 전 준비, 09:00~15:20 장중, 15:40 일일 보고)
+PAUSE_FROM, PAUSE_TO = dtime(7, 30), dtime(16, 0)
+
+
+def allowed(now: datetime) -> bool:
+    return now.weekday() >= 5 or not (PAUSE_FROM <= now.time() < PAUSE_TO)
+
+
+def wait_until_allowed(now_fn=datetime.now, sleep=time.sleep) -> None:
+    """수집 금지 시간이면 16:00 까지 기다린다."""
+    now = now_fn()
+    if allowed(now):
+        return
+    resume = datetime.combine(now.date(), PAUSE_TO)
+    print(f"  [쉬는 시간] 스윙 봇 시간대라 {resume:%m-%d %H:%M} 까지 멈춥니다.", flush=True)
+    while not allowed(now_fn()):
+        sleep(min(300, max(1, (resume - now_fn()).total_seconds())))
+    print(f"  [다시 시작] {now_fn():%m-%d %H:%M}", flush=True)
+
+
 def save(path: Path, bars: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
@@ -85,54 +123,121 @@ def main(argv=None) -> int:
     ap.add_argument("--list", default="", help="수집 목록 CSV(Date,Code) 경로. 예: daytrade/top50_prev_amount.csv (전일 거래대금 상위 50)")
     ap.add_argument("--codes", default="", help="지정 종목만 모든 날짜 수집 (예: 069500 = KODEX 200, 시장 흐름 확인용)")
     ap.add_argument("--out", default="data/minutes")
+    ap.add_argument("--oldest-first", action="store_true", help="오래된 날짜부터 (서버에서 먼저 지워지는 날부터)")
+    ap.add_argument("--env-file", default=".env", help="키 파일. 실전 조회용 키는 .env.collect (스윙 봇 .env 와 분리)")
+    ap.add_argument("--workers", type=int, default=0, help="동시 조회 수 (0=자동: 초당 한도에 맞춤)")
+    ap.add_argument("--rate", type=float, default=0, help="초당 조회 한도 (0=기본: 모의 1.8, 실전 15)")
+    ap.add_argument("--paper-too", action="store_true",
+                    help="모의 키(.env)도 함께 사용 (평일 07:30~16:00 에는 모의 키만 쉼)")
+    ap.add_argument("--anytime", action="store_true", help="평일 07:30~16:00 에도 수집 (스윙 봇이 안 돌 때만)")
     a = ap.parse_args(argv)
 
-    cfg = load_config()
-    kis = KisClient(cfg)
+    def client(env_file: str, rate: float):
+        # 키 파일마다 따로 읽는다 (앞서 읽은 파일의 값이 섞이지 않게 KIS_/BOT_ 환경변수를 잠시 비움)
+        saved = {n: v for n, v in os.environ.items() if n.startswith(("KIS_", "BOT_"))}
+        for n in saved:
+            del os.environ[n]
+        try:
+            cfg = load_config(env_file, require_keys=False)   # 시세 조회만 하므로 계좌번호는 필요 없음
+        finally:
+            for n in [n for n in os.environ if n.startswith(("KIS_", "BOT_"))]:
+                del os.environ[n]
+            os.environ.update(saved)
+        if not (cfg.app_key and cfg.app_secret):
+            raise SystemExit(f"{env_file} 에 KIS_APP_KEY / KIS_APP_SECRET 이 없습니다.")
+        k = ReadOnlyKis(cfg)
+        if rate:
+            k._min_interval = 1.0 / rate
+        return cfg, k
+
+    cfg, kis = client(a.env_file, a.rate)
     out = Path(a.out)
-    print(f"[분봉 수집] 서버: {'모의' if cfg.is_paper else '실전'} (조회만, 주문 없음)")
+    rate = a.rate or cfg.rate_per_sec
+    workers = a.workers or max(2, round(rate * 2))   # 응답에 1~1.5초 걸려서 한도만큼 겹쳐 보냄
+    anytime = a.anytime or not cfg.is_paper           # 실전(수집 전용) 키는 스윙 봇과 키가 달라 장중에도 받음
+    lanes = [(kis, workers, anytime, f"{'모의' if cfg.is_paper else '실전'}({a.env_file})")]
+    if a.paper_too:
+        pcfg, pkis = client(".env", 0)
+        lanes.append((pkis, 3, False, "모의(.env, 평일 07:30~16:00 쉼)"))
+    for k, w, any_, name in lanes:
+        print(f"[분봉 수집] {name}: 동시 {w}개, 초당 최대 {1 / k._min_interval:.1f}건 (조회만, 주문 없음)")
 
     if a.probe:
         date, code = load_candidates(1)[0]
         try:
             bars = fetch_day(kis, code, date)
         except KisError as e:
-            print(f"실패: {e}\n→ 이 키로는 과거 분봉 조회가 안 됩니다. 결과를 Claude에게 알려 주세요.")
+            print(f"실패: {e} → 이 키로는 과거 분봉 조회가 안 됩니다. 결과를 Claude에게 알려 주세요.")
             return 2
         print(f"성공: {code} {date} 분봉 {len(bars)}개 (첫 {bars[0]['time'] if bars else '-'}, "
               f"마지막 {bars[-1]['time'] if bars else '-'})")
         return 0 if len(bars) > 300 else 3
 
     if a.list:
-        with open(a.list, encoding="utf-8") as f:
-            rows = list(csv.DictReader(f))
+        rows = []
+        for path in a.list.split(","):      # 여러 목록은 쉼표로 (겹치는 종목-일은 한 번만)
+            with open(path, encoding="utf-8") as f:
+                rows += list(csv.DictReader(f))
         dates = sorted({r["Date"] for r in rows}, reverse=True)[:a.days]
         keep = set(dates)
-        pairs = [(r["Date"], r["Code"]) for r in rows if r["Date"] in keep]
+        pairs = sorted({(r["Date"], r["Code"]) for r in rows if r["Date"] in keep})
     elif a.codes:
         dates = sorted({d for d, _ in load_candidates(a.days)}, reverse=True)
         pairs = [(d, c) for d in dates for c in a.codes.split(",")]
     else:
         pairs = load_candidates(a.days, a.min_amount)
     todo = [(d, c) for d, c in pairs if not (out / d / f"{c}.csv").exists()]
+    if a.oldest_first:
+        todo.sort()
     if a.limit:
         todo = todo[:a.limit]
     print(f"받을 종목-일: {len(todo)}개 (이미 받은 것은 건너뜀)")
-    t0, fails = time.time(), 0
-    for i, (d, c) in enumerate(todo, 1):
-        try:
-            bars = fetch_day(kis, c, d)
-            if bars:
-                save(out / d / f"{c}.csv", bars)
-        except KisError as e:
-            fails += 1
-            print(f"  실패 {c} {d}: {e}")
-            if fails >= 20 and fails > i // 2:
-                print("실패가 너무 많아 멈춥니다.")
-                return 2
-        if i % 50 == 0 or i == len(todo):
-            el = time.time() - t0
-            print(f"  {i}/{len(todo)}  경과 {el/60:.1f}분, 남은 예상 {el/i*(len(todo)-i)/60:.0f}분", flush=True)
+    t0 = time.time()
+    q: queue.Queue = queue.Queue()
+    for it in todo:
+        q.put((it, 0))
+    state = {"done": 0, "gave_up": 0}
+    lock = threading.Lock()
+
+    def worker(k, any_: bool):
+        while True:
+            if not any_:
+                wait_until_allowed()
+            try:
+                (d, c), tries = q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                bars = fetch_day(k, c, d)
+                save(out / d / f"{c}.csv", bars)   # 거래정지 등으로 분봉이 없으면 빈 파일 (다시 받지 않게)
+            except KisError as e:
+                if tries < 3:
+                    q.put(((d, c), tries + 1))     # 뒤로 돌려서 나중에 다시
+                    time.sleep(2)
+                    continue
+                print(f"  실패(포기) {c} {d}: {e}", flush=True)
+                with lock:
+                    state["gave_up"] += 1
+            with lock:
+                state["done"] += 1
+                i = state["done"]
+                if i % 200 == 0 or i == len(todo):
+                    el = time.time() - t0
+                    print(f"  {datetime.now():%m-%d %H:%M}  {i}/{len(todo)}  (지금 {d})  경과 {el/60:.0f}분, "
+                          f"남은 예상 {el/i*(len(todo)-i)/60:.0f}분", flush=True)
+
+    threads = []
+    for k, w, any_, _ in lanes:
+        k.token()   # 토큰을 먼저 한 번 받아 둔다 (여러 스레드가 동시에 발급 요청하지 않게)
+        for _ in range(w):
+            t = threading.Thread(target=worker, args=(k, any_), daemon=True)
+            t.start()
+            threads.append(t)
+    for t in threads:
+        t.join()
+    if state["gave_up"]:
+        print(f"{state['gave_up']}건은 받지 못했습니다. 다시 실행하면 그것만 다시 받습니다.")
+        return 1
     print("완료")
     return 0
 
