@@ -1,9 +1,10 @@
-# 봇
+# Keep this file ASCII-only: pip on Korean Windows reads it as cp949.
+# bot
 requests>=2.31
-exchange_calendars>=4.5   # 한국거래소 휴장일
-tzdata                    # Windows 에서 한국시간(zoneinfo) 사용
-# 백테스트
+exchange_calendars>=4.5
+tzdata
+# backtest
 pandas>=2.1
 numpy>=1.26
-# 테스트
+# tests
 pytest>=8
