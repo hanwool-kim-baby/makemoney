@@ -65,6 +65,9 @@ CFG = {
     "f_gap_min": None,          # 시가 갭(시가/전일종가-1) ≥ x
     "f_gap_max": None,          # 시가 갭 ≤ x
     **S2.ORB_VWAP_EMA_CFG,
+    "u_price_min": 1000,        # 90분 매매법 주가 범위 (D-051)
+    "u_price_max": 300000,
+    "u_macd": None,             # "signal": MACD선>신호선 (D-053), "zero": MACD선>0
     "bar_minutes": 1,           # H3 봉 단위 (1분봉 기본, 3·5분 비교용)
 }
 
@@ -433,6 +436,46 @@ def summary(acct: Account, cfg=CFG) -> dict:
     avg_l = sum(x.ret for x in loss) / len(loss) if loss else 0.0
     return {"trades": len(t), "return": acct.cash / cfg["capital"] - 1, "win_rate": len(wins) / len(t) if t else 0.0,
             "avg_win": avg_w, "avg_loss": avg_l, "payoff": (avg_w / -avg_l) if avg_l else float("nan"), "mdd": mdd}
+
+
+def run_list(data_dir: Path, strategy: str, list_path: Path, cfg=CFG,
+             market: dict[str, list[tuple[str, float]]] | None = None) -> Account:
+    """장 전에 정해진 종목 목록(예: 전일 거래대금 상위 50)으로 실행. 목록이 장 전 정보라 causal 검사는 끔.
+
+    cfg 키: u_price_min/u_price_max (전일 종가), u_macd ("signal"=MACD선>신호선, "zero"=MACD선>0, None)
+    """
+    cfg = {**cfg, "causal": False}
+    uni: dict[str, dict[str, dict]] = {}
+    with list_path.open(encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            pc = float(r["prev_close"])
+            if not (cfg.get("u_price_min", 0) <= pc <= cfg.get("u_price_max", 1e12)):
+                continue
+            m = cfg.get("u_macd")
+            if m == "signal" and r.get("macd_gt_signal") != "1":
+                continue
+            if m == "zero" and r.get("macd_gt_zero") != "1":
+                continue
+            fl = lambda k: float(r[k]) if r.get(k) not in (None, "") else float("nan")
+            uni.setdefault(r["Date"], {})[r["Code"]] = {"prev_close": pc, "prev_ret": fl("prev_ret"),
+                                                        "prev_high": fl("prev_high"), "prev_low": fl("prev_low")}
+    acct = Account(cfg["capital"])
+    for date in sorted(uni):
+        ddir = data_dir / date
+        if not ddir.is_dir():
+            continue
+        codes = uni[date]
+        day = {}
+        for c in codes:
+            fp = ddir / f"{c}.csv"
+            if fp.exists():
+                b = load_bars(fp)
+                if len(b) > 30:
+                    day[c] = resample(b, cfg["bar_minutes"])
+        if day:
+            prev = {c: codes[c]["prev_close"] for c in day}
+            run_day(date, day, prev, strategy, acct, cfg, (market or {}).get(date), codes)
+    return acct
 
 
 def main(argv=None):
