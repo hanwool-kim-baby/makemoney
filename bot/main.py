@@ -55,6 +55,10 @@ def is_trading_day(d) -> bool:
 
 
 def setup_logging(data_dir):
+    # Windows 콘솔(cp949)에서 이모지 알림 로그가 깨지지 않게 UTF-8 로 출력
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     data_dir.mkdir(parents=True, exist_ok=True)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     root = logging.getLogger()
