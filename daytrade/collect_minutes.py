@@ -175,12 +175,17 @@ def main(argv=None) -> int:
 
     if a.list:
         rows = []
-        for path in a.list.split(","):      # 여러 목록은 쉼표로 (겹치는 종목-일은 한 번만)
+        for rank, path in enumerate(a.list.split(",")):      # 여러 목록은 쉼표로 (겹치는 종목-일은 한 번만)
             with open(path, encoding="utf-8") as f:
-                rows += list(csv.DictReader(f))
+                rows += [dict(r, _rank=rank) for r in csv.DictReader(f)]
         dates = sorted({r["Date"] for r in rows}, reverse=True)[:a.days]
         keep = set(dates)
-        pairs = sorted({(r["Date"], r["Code"]) for r in rows if r["Date"] in keep})
+        first: dict[tuple[str, str], int] = {}
+        for r in rows:
+            if r["Date"] in keep:
+                first.setdefault((r["Date"], r["Code"]), r["_rank"])
+        rank_of = first
+        pairs = sorted(first)
     elif a.codes:
         dates = sorted({d for d, _ in load_candidates(a.days)}, reverse=True)
         pairs = [(d, c) for d in dates for c in a.codes.split(",")]
@@ -188,7 +193,8 @@ def main(argv=None) -> int:
         pairs = load_candidates(a.days, a.min_amount)
     todo = [(d, c) for d, c in pairs if not (out / d / f"{c}.csv").exists()]
     if a.oldest_first:
-        todo.sort()
+        # 목록 순서가 우선 (앞에 적은 목록부터), 같은 목록 안에서는 오래된 날부터
+        todo.sort(key=lambda dc: (rank_of.get(dc, 0) if a.list else 0, dc))
     if a.limit:
         todo = todo[:a.limit]
     print(f"받을 종목-일: {len(todo)}개 (이미 받은 것은 건너뜀)")
