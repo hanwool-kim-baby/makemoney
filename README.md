@@ -108,3 +108,12 @@ python -m pytest -q            # 테스트
 ## 매매기준 바꾸기
 
 숫자는 모두 초기값입니다(D-014). 바꿀 때는 `bot/strategy.py` 의 `PARAMS` 와 `backtest/backtest_swing.py` 의 `CFG` 를 같이 바꾸고, 기준 문서의 `decisions.md` 에 기록하세요.
+
+## 매일 장 마감 자료 쌓기 (daytrade/daily_archive.py)
+
+급등주 무릎매매 K15(공시 거르기)·K16(재료 확인) 검증용. 조회만 하고 주문은 없음.
+
+- 한 번 실행: `python -m daytrade.daily_archive --env-file .env.collect`
+- 과거 뉴스 시험: `python -m daytrade.daily_archive --env-file .env.collect --news-probe 20251201 005930`
+- 자동 실행: Windows 작업 스케줄러에 `deploy\daily_archive.bat` 를 평일 지정 시각에 등록
+- 저장: `data/archive/YYYYMMDD/` (snapshot.csv, targets.csv, news.csv, index_0001.csv, index_1001.csv, master/), 1분봉은 `data/minutes/YYYYMMDD/`
