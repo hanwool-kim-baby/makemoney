@@ -94,6 +94,8 @@ def test_full_cycle(tmp_path):
     q.price = e.s["positions"]["000100"]["avg_cost"] * 1.11   # +10% 익절 (D-042)
     clock.t = datetime(2026, 12, 8, 10, 0); e.monitor()
     assert b.orders[2] == ("sell", "000100", total // 2) and e.s["positions"]["000100"]["took1"]
+    pos = e.s["positions"]["000100"]
+    assert pos["stop"] == pytest.approx(pos["avg_cost"])   # 익절 후 남은 물량 손절가 = 본전 (D-076)
 
     # 20일선 아래로 마감 → 전량 청산
     q.price = 9_000

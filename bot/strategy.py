@@ -27,6 +27,7 @@ PARAMS = dict(
     min_amount_today=0,            # 당일 거래대금 하한 없음 (D-041)
     exit_ma=5, exit_streak=2,      # 나머지 물량: 5일선 아래 2일 연속 마감 시 전량 (D-042)
     partial_frac=0.5,              # 1차 익절 비율
+    be_after_take1=True,           # +10% 1차 익절 체결 후 남은 물량 손절가를 평균단가(본전)로 올림 (D-076)
 )
 
 
@@ -152,6 +153,13 @@ def stop_after_add(stop: float, avg_cost: float, qty: int, equity_at_entry: floa
 
 
 # ---- 보유 종목 판단 ----
+
+def stop_after_take1(stop: float, avg_cost: float, p: dict = PARAMS) -> float:
+    """+10% 1차 익절 체결 후 손절가: 평균단가(본전)로 올린다. 원래 손절가가 더 높으면 그대로 (D-076)."""
+    if not p.get("be_after_take1"):
+        return stop
+    return max(stop, avg_cost)
+
 
 @dataclass
 class Action:
