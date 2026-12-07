@@ -52,6 +52,8 @@ CFG = dict(
     vp_bins=20,
     vp_vol=2.0,                    # 돌파 날 거래대금 >= 20일 평균 x 값
     vp_add="within",               # (D-044: within) 추가 물량: half=처음 목표의 50% / full=100% / within=처음 목표 안에서 모자란 만큼
+    gap_max=None, be_after_take1=True,  # D-076 익절 후 본전 손절
+    rank_by="amt", idx_ma=20, idx_rising=False, eq_ma=None, eq_scale=0.0,
     warn_proxy=False,              # True면 투자경고 지정 요건(5일 +60% 또는 15일 +100%)을 최근 10일 안에 충족한 종목 제외
 )
 
@@ -102,6 +104,8 @@ def prepare(panel, start, end):
     if CFG["max_ext"] is not None:
         sig &= (C / ma20) <= CFG["max_ext"]
     dret = C / C.shift(1) - 1
+    if CFG["gap_max"] is not None:
+        sig &= O <= C.shift(1) * (1 + CFG["gap_max"])
     if CFG["day_ret_max"] is not None:
         sig &= dret <= CFG["day_ret_max"]
     if CFG["day_ret_min"] is not None:
@@ -141,7 +145,14 @@ def prepare(panel, start, end):
     sig = parts[CFG["entry_types"][0]].copy()
     for k in CFG["entry_types"][1:]:
         sig |= parts[k]
-    strength = (A / avg_amt).where(sig)
+    if CFG["rank_by"] == "rs20":
+        strength = (C / C.shift(20)).where(sig)
+    elif CFG["rank_by"] == "low_ext":
+        strength = (-(C / ma20)).where(sig)
+    elif CFG["rank_by"] == "rs60":
+        strength = (C / C.shift(60)).where(sig)
+    else:
+        strength = (A / avg_amt).where(sig)
     atr_pct = ((H - L) / C).rolling(20).mean()
     maX = C.rolling(CFG["exit_ma"]).mean()
     return dict(A=A, avg_amt=avg_amt, macd_below=(macd < macd_sig), atr_pct=atr_pct, maX=maX, C=C, O=O, H=H, L=L, ma5=ma5, ma20=ma20, sig=sig, strength=strength, market=market,
@@ -154,7 +165,13 @@ def run(panel, ks, kq, start, end):
     if CFG["vp_window"]:
         d["Hv"], d["Lv"], d["Cv"], d["Av"] = H.values, L.values, C.values, d["A"].reindex_like(C).values
         d["pos_of"] = {k: i for i, k in enumerate(C.index)}; d["col_of"] = {k: j for j, k in enumerate(C.columns)}
-    idx_weak = {"KOSPI": ks < ks.rolling(20).mean(), "KOSDAQ": kq < kq.rolling(20).mean()}
+    def _weak(x):
+        m = x.rolling(CFG["idx_ma"]).mean(); w = x < m
+        if CFG["idx_rising"]:
+            w = w | (m <= m.shift(1))
+        return w
+    idx_weak = {"KOSPI": _weak(ks), "KOSDAQ": _weak(kq)}
+    eq_hist = []
     cash = CFG["capital"]; pos = {}; trades = []; equity_curve = []
     peak = cash; halted = False; month_start_eq = cash; cur_month = None; prev_eq = cash
     pending = []  # nextday 모드: 전날 신호 (code, 신호일 고가)
@@ -223,6 +240,8 @@ def run(panel, ks, kq, start, end):
                 q = max(1, int(p["qty"] * CFG["partial_frac"]))
                 sell(code, q, max(o, p["avg_cost"] * (1 + p["take1"])), date, f"1차 익절 +{p['take1']*100:.1f}%")
                 p["took1"] = True
+                if CFG["be_after_take1"]:
+                    p["stop"] = max(p["stop"], p["avg_cost"])
             # 종가 판단
             if code not in pos:
                 continue
@@ -294,6 +313,8 @@ def run(panel, ks, kq, start, end):
                 stop = min(max(ma20.at[date, code] * 0.99, c * (1 - CFG["stop_max"])), c * (1 - CFG["stop_min"]))
                 risk_per_share = c - stop
                 target_val = CFG["max_weight"] * eq if CFG["ignore_risk_cap"] else min(CFG["risk_per_trade"] * eq / risk_per_share * c, CFG["max_weight"] * eq)
+                if CFG["eq_ma"] and len(eq_hist) >= CFG["eq_ma"] and eq < np.mean(eq_hist[-CFG["eq_ma"]:]):
+                    target_val *= CFG["eq_scale"]
                 if idx_weak[d["market"][code] if d["market"][code] in idx_weak else "KOSPI"].get(date, False):
                     target_val *= CFG["index_weak_scale"]
                 total_qty = int(target_val / c)
@@ -314,7 +335,7 @@ def run(panel, ks, kq, start, end):
                 if not got:
                     del pos[code]
         eq = cash + sum(p["qty"] * C.at[date, k] for k, p in pos.items())
-        equity_curve.append((date, eq)); prev_eq = eq
+        equity_curve.append((date, eq)); prev_eq = eq; eq_hist.append(eq)
 
     # 기간 종료: 보유분은 마지막 종가로 평가 (매도 비용 반영)
     last = d["dates"][-1]

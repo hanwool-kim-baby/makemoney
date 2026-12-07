@@ -201,6 +201,11 @@ class Engine:
                     got = self.safe_execute("sell", code, min(a.qty, pos["qty"]), q.price, a.reason)
                     if got and a.reason.startswith("1차 익절"):
                         pos["took1"] = True
+                        if code in self.s["positions"]:
+                            old_stop = pos["stop"]
+                            pos["stop"] = st.stop_after_take1(pos["stop"], pos["avg_cost"], self.p)
+                            if pos["stop"] != old_stop:
+                                log.info("본전 손절로 올림 %s: %s → %s", code, f"{old_stop:,.0f}", f"{pos['stop']:,.0f}")
                 elif a.kind == "buy":
                     allowed, why = self.new_entries_allowed()
                     pos["add_qty"] = 0   # 성공·실패와 관계없이 불타기는 한 번만

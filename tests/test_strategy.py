@@ -172,3 +172,10 @@ def test_entry_safety_checks():
     assert st.entry_block_reason(q, 9_500) == "VI 발동"
     q.vi, q.tradable = False, False
     assert "종목 상태" in st.entry_block_reason(q, 9_500)
+
+
+def test_stop_after_take1_breakeven():
+    # D-076: 1차 익절 후 손절가를 본전으로 올리되, 원래 손절가가 더 높으면 낮추지 않는다
+    assert st.stop_after_take1(9_400, 10_000) == 10_000
+    assert st.stop_after_take1(10_200, 10_000) == 10_200
+    assert st.stop_after_take1(9_400, 10_000, dict(st.PARAMS, be_after_take1=False)) == 9_400
