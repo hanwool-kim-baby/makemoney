@@ -65,3 +65,35 @@ class FakeIndex:
 def test_fetch_index_minutes_pages():
     bars = fetch_index_minutes(FakeIndex(), "1001", "20261207")
     assert [b["time"] for b in bars] == ["090000", "090100", "152000", "153000"]
+
+
+def test_parse_master_ignores_control_chars():
+    tail = 222
+    line = "005930".ljust(9) + "KR7005930003" + "삼성전자" + "ST" + "0" * 10 + "\x1c" + "0" * (tail - 14) + "\n"
+    rows = parse_master(line.encode("cp949"), tail)
+    assert len(rows) == 1 and rows[0]["code"] == "005930" and rows[0]["group"] == "ST"
+
+
+class FakeNewsNoCont:
+    """연속조회 표시 없이 시각을 앞당겨 다시 요청해야 하는 경우."""
+    def __init__(self):
+        self.hours = []
+
+    def _call(self, method, path, tr_id, params, tr_cont=""):
+        h = params["FID_INPUT_HOUR_1"]
+        self.hours.append(h)
+        if h == "0000235959":
+            rows = [("153000", "3"), ("120000", "2")]
+        elif h == "0000120000":
+            rows = [("120000", "2"), ("090000", "1"), ("080000", "0")]
+        else:
+            rows = [("090000", "1")]
+        return {"output1": [{"data_dt": "20261207", "data_tm": t, "hts_pbnt_titl_cntt": s,
+                             "cntt_usiq_srno": s} for t, s in rows]}, {}
+
+
+def test_fetch_news_time_fallback():
+    k = FakeNewsNoCont()
+    news = fetch_news(k, "005930", "20261207")
+    assert [n["serial"] for n in news] == ["0", "1", "2", "3"]
+    assert k.hours[:2] == ["0000235959", "0000120000"]

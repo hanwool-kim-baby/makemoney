@@ -62,7 +62,10 @@ INDEX_FIELDS = ["time", "open", "high", "low", "close", "volume", "amount"]
 def parse_master(raw: bytes, tail: int) -> list[dict]:
     """KIS 종목 마스터(.mst) → [{code, name, group}]. 형식은 KIS 공식 예제(stocks_info)와 같음."""
     out = []
-    for row in raw.decode("cp949", errors="replace").splitlines(keepends=True):
+    # splitlines() 는 \x1c 같은 제어문자에서도 줄을 끊어 고정폭이 깨지므로 \n 으로만 나눈다.
+    # 공식 예제는 파일을 줄 단위로 읽어 줄바꿈까지 길이에 넣으므로 똑같이 맞춘다.
+    for row in raw.decode("cp949", errors="replace").split("\n"):
+        row = row.rstrip("\r") + "\n"
         if len(row) <= tail:
             continue
         head, part2 = row[: len(row) - tail], row[-tail:]
@@ -125,10 +128,10 @@ def fetch_news(kis: KisClient, code: str, date: str, max_pages: int = 20) -> lis
             "FID_NEWS_OFER_ENTP_CODE": "", "FID_COND_MRKT_CLS_CODE": "", "FID_INPUT_ISCD": code,
             "FID_TITL_CNTT": "", "FID_INPUT_DATE_1": "00" + date, "FID_INPUT_HOUR_1": hour,
             "FID_RANK_SORT_CLS_CODE": "", "FID_INPUT_SRNO": ""}, tr_cont=tr_cont)
-        rows = body.get("output", []) or []
+        rows = body.get("output") or body.get("output1") or []
         if isinstance(rows, dict):
             rows = [rows]
-        older = False
+        older, new = False, 0
         for r in rows:
             d = r.get("data_dt", "")
             if d < date:
@@ -140,6 +143,7 @@ def fetch_news(kis: KisClient, code: str, date: str, max_pages: int = 20) -> lis
             if key in seen:
                 continue
             seen.add(key)
+            new += 1
             out.append({
                 "date": d, "time": r.get("data_tm", ""), "code": code,
                 "title": r.get("hts_pbnt_titl_cntt", ""), "source": r.get("dorg", ""),
@@ -147,9 +151,16 @@ def fetch_news(kis: KisClient, code: str, date: str, max_pages: int = 20) -> lis
                 "serial": r.get("cntt_usiq_srno", ""),
                 "codes": " ".join(x for x in (r.get(f"iscd{i}", "").strip() for i in range(1, 6)) if x),
             })
-        if older or not rows or _tr_cont(headers) not in ("M", "F"):
+        if older or not rows or not new:
             break
-        tr_cont = "N"
+        if _tr_cont(headers) in ("M", "F"):
+            tr_cont = "N"
+        else:
+            # 연속조회 표시가 없으면 이번 쪽에서 가장 이른 시각부터 다시 요청 (같은 제목은 위에서 걸러짐)
+            earliest = min(r.get("data_tm", "") for r in rows if r.get("data_dt") == date)
+            if not earliest or "0000" + earliest == hour:
+                break
+            hour, tr_cont = "0000" + earliest, ""
     out.sort(key=lambda x: x["time"])
     return out
 
@@ -228,15 +239,41 @@ def main(argv=None) -> int:
         except KisError as e:
             print(f"실패: {e}")
             return 2
-        print(f"{c} {d} 제목 {len(news)}건")
+        try:  # 날짜를 무시하고 최신 것만 주는지도 보이도록, 첫 쪽에 실제로 온 날짜 범위를 같이 출력
+            body, _ = kis._call("GET", NEWS_PATH, NEWS_TR, {
+                "FID_NEWS_OFER_ENTP_CODE": "", "FID_COND_MRKT_CLS_CODE": "", "FID_INPUT_ISCD": c,
+                "FID_TITL_CNTT": "", "FID_INPUT_DATE_1": "00" + d, "FID_INPUT_HOUR_1": "0000235959",
+                "FID_RANK_SORT_CLS_CODE": "", "FID_INPUT_SRNO": ""})
+            raw = body.get("output") or body.get("output1") or []
+            raw = [raw] if isinstance(raw, dict) else raw
+            dts = sorted({r.get("data_dt", "") for r in raw})
+            print(f"첫 쪽 {len(raw)}건, 날짜 범위 {dts[0] if dts else '-'} ~ {dts[-1] if dts else '-'}")
+        except KisError as e:
+            print(f"첫 쪽 확인 실패: {e}")
+        print(f"{c} {d} 그날 제목 {len(news)}건")
         for n in news[:10]:
             print(f"  {n['time']} [{n['source']}] {n['title']}")
         return 0
 
-    date = a.date or datetime.now().strftime("%Y%m%d")
+    now = datetime.now()
+    date = a.date or now.strftime("%Y%m%d")
+    if not a.date and now.weekday() < 5 and "0800" <= now.strftime("%H%M") < "1540":
+        print("장중(08:00~15:40)에는 실행하지 않습니다. 장 마감 뒤에 다시 실행하세요.")
+        return 0
     root = Path(a.out)
     arch = root / "archive" / date
     t0 = time.time()
+
+    # 휴장일 확인: 오늘 날짜의 코스피 지수 1분봉이 하나도 없으면 휴장일로 보고 끝낸다.
+    if not a.date:
+        try:
+            first = fetch_index_minutes(kis, "0001", date, max_pages=1)
+        except KisError as e:
+            print(f"지수 확인 실패: {e}")
+            return 2
+        if not first:
+            print(f"{date}: 오늘 지수 1분봉이 없어 끝냅니다 (휴장일이거나 장 시작 전).")
+            return 0
 
     # ④ 마스터 + 전 종목 시세·경고 상태
     snap_path = arch / "snapshot.csv"
