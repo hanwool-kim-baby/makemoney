@@ -44,6 +44,7 @@ BASE = {
     "b3": None,   # 하루 손실 중단선 예 0.03
     "b4": None,   # 동시 보유 위험 합계 예 0.03
     "b5": None,   # 지수(대용 ETF) 전일 대비 이하이면 신규 매수 안 함 예 -0.01
+    "b6": None,   # 그날 손절이 연속 n번이면 그날 매매 중단 (D-078) 예 2
 }
 
 
@@ -229,6 +230,7 @@ def run_day(date: str, day: dict[str, list[Bar]], prev: dict[str, float], cash: 
     done_codes: set[str] = set()
     realized = 0.0
     n_trades = 0
+    closed: list[tuple[str, bool]] = []  # (청산 시각, 손절 여부)
 
     def settle(until: str, inclusive: bool):
         """until 이전(또는 이하)에 일어난 청산 이벤트를 반영."""
@@ -247,6 +249,7 @@ def run_day(date: str, day: dict[str, list[Bar]], prev: dict[str, float], cash: 
                                     proceeds - cost, (proceeds - cost) / cost if cost else 0.0))
                 if p.rem <= 0:
                     open_pos.remove(p)
+                    closed.append((t, reason == "stop"))
                     break
 
     for s in sigs:
@@ -261,6 +264,12 @@ def run_day(date: str, day: dict[str, list[Bar]], prev: dict[str, float], cash: 
             break
         if cfg["b3"] is not None and realized <= -start * cfg["b3"]:
             break
+        if cfg["b6"]:
+            streak = 0
+            for _, is_stop in sorted(closed):
+                streak = streak + 1 if is_stop else 0
+            if streak >= cfg["b6"]:
+                break
         if cfg["b5"] is not None and mkt:
             now = [r for t_, r in mkt if t_ <= s.t]
             if now and now[-1] <= cfg["b5"]:

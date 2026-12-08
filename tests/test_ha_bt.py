@@ -53,3 +53,16 @@ def test_overheat_excluded():
     bars = make([10000 * 1.21] * 60)
     w = select_watch({"000001": bars}, {"000001": 10000}, {**BASE, "min_amount": 0})
     assert "000001" not in w
+
+
+
+def test_b6_stops_after_two_consecutive_stops():
+    """3종목이 20분 간격으로 같은 패턴(매수 뒤 급락 손절) → b6=2면 2번째 손절 뒤 3번째는 안 삼."""
+    base = [10000 + 100 * i for i in range(1, 7)] + [10550, 10500, 10450, 10500, 10560, 10620] + [9000] * 300
+    day = {c: make([10000] * (20 * n) + base) for n, c in enumerate(["000001", "000002", "000003"])}
+    prev = {c: 10000 for c in day}
+    cfg = {**BASE, "min_amount": 0}
+    _, tr_all = run_day("20260101", day, prev, 1_000_000, cfg)
+    _, tr_b6 = run_day("20260101", day, prev, 1_000_000, {**cfg, "b6": 2})
+    assert [t.reason for t in tr_all] == ["stop"] * 3
+    assert len(tr_b6) == 2
