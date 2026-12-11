@@ -46,6 +46,22 @@ class ReadOnlyKis(KisClient):
         raise RuntimeError("수집기에서는 주문할 수 없습니다.")
 
 
+def first_available(kis, dates: list[str], probe: str = "005930") -> str:
+    """dates(오름차순) 중 KIS 서버에 1분봉이 남아 있는 가장 오래된 날."""
+    for d in dates[:30]:
+        if fetch_day(kis, probe, d):
+            return d
+    return dates[0]
+
+
+def keep_awake() -> None:
+    """수집하는 동안 윈도우가 절전 모드로 들어가지 않게 한다 (프로그램이 끝나면 자동으로 풀림)."""
+    if sys.platform == "win32":
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+
+
 def fetch_day(kis: KisClient, code: str, date: str) -> list[dict]:
     """한 종목·하루의 1분봉 (09:00~15:30, 오래된 순)."""
     bars: dict[str, dict] = {}
@@ -192,6 +208,13 @@ def main(argv=None) -> int:
     else:
         pairs = load_candidates(a.days, a.min_amount)
     todo = [(d, c) for d, c in pairs if not (out / d / f"{c}.csv").exists()]
+    # 서버에서 이미 지워진 날은 빼기 (빈 파일로 저장돼 '받은 것'으로 잘못 남지 않게)
+    if todo:
+        first = first_available(kis, sorted({d for d, _ in todo}))
+        dropped = sum(1 for d, _ in todo if d < first)
+        if dropped:
+            print(f"서버에 남아 있는 가장 오래된 날 {first}: 그 전 {dropped}건은 이미 지워져서 건너뜀")
+        todo = [(d, c) for d, c in todo if d >= first]
     if a.oldest_first:
         # 목록 순서가 우선 (앞에 적은 목록부터), 같은 목록 안에서는 오래된 날부터
         todo.sort(key=lambda dc: (rank_of.get(dc, 0) if a.list else 0, dc))
@@ -232,6 +255,7 @@ def main(argv=None) -> int:
                     print(f"  {datetime.now():%m-%d %H:%M}  {i}/{len(todo)}  (지금 {d})  경과 {el/60:.0f}분, "
                           f"남은 예상 {el/i*(len(todo)-i)/60:.0f}분", flush=True)
 
+    keep_awake()
     threads = []
     for k, w, any_, _ in lanes:
         k.token()   # 토큰을 먼저 한 번 받아 둔다 (여러 스레드가 동시에 발급 요청하지 않게)
