@@ -188,6 +188,29 @@ def fetch_index_minutes(kis: KisClient, index_code: str, date: str, max_pages: i
     return [bars[t] for t in sorted(bars)]
 
 
+def merge_bars(old: list[dict], new: list[dict]) -> list[dict]:
+    """같은 시각은 새 것으로, 시각 순 정렬."""
+    bars = {b["time"]: b for b in old}
+    bars.update({b["time"]: b for b in new})
+    return [bars[t] for t in sorted(bars)]
+
+
+def save_index_minutes(kis: KisClient, arch: Path, date: str) -> None:
+    """KIS는 한 번에 최근 약 100분만 주므로, 장중 여러 번 실행해 파일에 합친다 (--index-only)."""
+    for ic in ("0001", "1001"):
+        p = arch / f"index_{ic}.csv"
+        try:
+            bars = fetch_index_minutes(kis, ic, date)
+        except KisError as e:
+            print(f"지수 {ic} 실패: {e}")
+            continue
+        old = read_csv(p) if p.exists() else []
+        merged = merge_bars(old, bars)
+        write_csv(p, merged, INDEX_FIELDS)
+        span = f"{merged[0]['time']}~{merged[-1]['time']}" if merged else "-"
+        print(f"지수 {ic} 1분봉 이번 {len(bars)}개, 합계 {len(merged)}개 ({span})")
+
+
 def _tr_cont(headers: dict) -> str:
     for k, v in headers.items():
         if k.lower() == "tr_cont":
@@ -219,6 +242,8 @@ def main(argv=None) -> int:
     ap.add_argument("--skip-news", action="store_true")
     ap.add_argument("--rate", type=float, default=0,
                     help="초당 호출 수 (기본: 실전 15). 1년치 수집과 같은 키로 동시에 돌리면 5 정도로 낮추기")
+    ap.add_argument("--index-only", action="store_true",
+                    help="지수 1분봉만 받아 합치기 (장중에도 실행 가능, 호출 몇 건)")
     ap.add_argument("--news-probe", nargs=2, metavar=("YYYYMMDD", "CODE"),
                     help="과거 날짜 뉴스 제목이 나오는지 시험")
     a = ap.parse_args(argv)
@@ -257,6 +282,9 @@ def main(argv=None) -> int:
 
     now = datetime.now()
     date = a.date or now.strftime("%Y%m%d")
+    if a.index_only:
+        save_index_minutes(kis, Path(a.out) / "archive" / date, date)
+        return 0
     if not a.date and now.weekday() < 5 and "0800" <= now.strftime("%H%M") < "1540":
         print("장중(08:00~15:40)에는 실행하지 않습니다. 장 마감 뒤에 다시 실행하세요.")
         return 0
@@ -306,16 +334,7 @@ def main(argv=None) -> int:
     print(f"대상 종목 (고가 +{MIN_HIGH_PCT:g}% 이상, 전일 종가 {MIN_PRICE:,}~{MAX_PRICE:,}원): {len(targets)}개")
 
     # ③ 지수 1분봉
-    for ic in ("0001", "1001"):
-        p = arch / f"index_{ic}.csv"
-        if p.exists():
-            continue
-        try:
-            bars = fetch_index_minutes(kis, ic, date)
-            write_csv(p, bars, INDEX_FIELDS)
-            print(f"지수 {ic} 1분봉 {len(bars)}개")
-        except KisError as e:
-            print(f"지수 {ic} 실패: {e}")
+    save_index_minutes(kis, arch, date)
 
     # ① 뉴스·공시 제목
     if not a.skip_news and not (arch / "news.csv").exists():

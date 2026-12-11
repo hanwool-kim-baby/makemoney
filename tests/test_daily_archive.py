@@ -97,3 +97,11 @@ def test_fetch_news_time_fallback():
     news = fetch_news(k, "005930", "20261207")
     assert [n["serial"] for n in news] == ["0", "1", "2", "3"]
     assert k.hours[:2] == ["0000235959", "0000120000"]
+
+
+def test_merge_bars():
+    from daytrade.daily_archive import merge_bars
+    old = [{"time": "090000", "close": "1"}, {"time": "090100", "close": "2"}]
+    new = [{"time": "090100", "close": "3"}, {"time": "153000", "close": "4"}]
+    m = merge_bars(old, new)
+    assert [b["time"] for b in m] == ["090000", "090100", "153000"] and m[1]["close"] == "3"
