@@ -105,3 +105,9 @@ def test_merge_bars():
     new = [{"time": "090100", "close": "3"}, {"time": "153000", "close": "4"}]
     m = merge_bars(old, new)
     assert [b["time"] for b in m] == ["090000", "090100", "153000"] and m[1]["close"] == "3"
+
+
+def test_merge_bars_drops_summary_rows():
+    from daytrade.daily_archive import merge_bars
+    m = merge_bars([{"time": "153000"}, {"time": "888888"}, {"time": "999999"}], [])
+    assert [b["time"] for b in m] == ["153000"]
