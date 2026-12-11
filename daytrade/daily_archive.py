@@ -176,7 +176,8 @@ def fetch_index_minutes(kis: KisClient, index_code: str, date: str, max_pages: i
         new = 0
         for r in rows:
             t = r.get("stck_cntg_hour", "")
-            if r.get("stck_bsop_date") != date or not t or t in bars:
+            # 888888·999999 처럼 KIS가 붙이는 장 마감 요약 줄은 실제 시각이 아니므로 뺀다
+            if r.get("stck_bsop_date") != date or not t or t in bars or t >= "240000":
                 continue
             new += 1
             bars[t] = {"time": t, "open": r.get("bstp_nmix_oprc"), "high": r.get("bstp_nmix_hgpr"),
@@ -190,7 +191,7 @@ def fetch_index_minutes(kis: KisClient, index_code: str, date: str, max_pages: i
 
 def merge_bars(old: list[dict], new: list[dict]) -> list[dict]:
     """같은 시각은 새 것으로, 시각 순 정렬."""
-    bars = {b["time"]: b for b in old}
+    bars = {b["time"]: b for b in old if b["time"] < "240000"}
     bars.update({b["time"]: b for b in new})
     return [bars[t] for t in sorted(bars)]
 
