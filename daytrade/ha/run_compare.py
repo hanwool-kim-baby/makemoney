@@ -11,7 +11,7 @@ import csv
 from pathlib import Path
 
 from daytrade.backtest_day import load_market
-from daytrade.ha.bt_ha import BASE, load_days, load_prev, run
+from daytrade.ha.bt_ha import BASE, load_days, load_pickles, load_prev, run
 
 KEYS = ["return", "trades", "win_rate", "avg_win", "avg_loss", "payoff", "expect", "mdd", "loss_months", "months"]
 
@@ -48,11 +48,18 @@ def main(argv=None):
     ap.add_argument("--market-code", default="229200")
     ap.add_argument("--out", default="results_ha")
     ap.add_argument("--split", type=float, default=0.75)
+    ap.add_argument("--pickles", default="", help="prep_s4 결과 폴더 (있으면 --data/--panel 대신 사용)")
     a = ap.parse_args(argv)
-    data = Path(a.data)
-    prev = load_prev(Path(a.panel))
-    mkt = load_market(Path(a.market), a.market_code)
-    dates = sorted(p.name for p in data.iterdir() if p.is_dir() and p.name in prev)
+    if a.pickles:
+        all_days, mkt = load_pickles(Path(a.pickles))
+        dates = [d for d, _, _ in all_days]
+        load = lambda s, e: [x for x in all_days if s <= x[0] <= e]
+    else:
+        data = Path(a.data)
+        prev = load_prev(Path(a.panel))
+        mkt = load_market(Path(a.market), a.market_code)
+        dates = sorted(p.name for p in data.iterdir() if p.is_dir() and p.name in prev)
+        load = lambda s, e: load_days(data, prev, s, e)
     cut = dates[int(len(dates) * a.split)]
     periods = {"전체": (dates[0], dates[-1]), "고르기": (dates[0], dates[int(len(dates) * a.split) - 1]),
                "확인": (cut, dates[-1])}
@@ -63,7 +70,7 @@ def main(argv=None):
     def go(name, over):
         cfg = {**BASE, **over}
         for pname, (s, e) in periods.items():
-            r = run(load_days(data, prev, s, e), cfg, mkt)
+            r = run(load(s, e), cfg, mkt)
             row = {"이름": name, "기간": pname, "시작": s, "끝": e, **{k: r[k] for k in KEYS}}
             rows.append(row)
             print(f"{name:32s} {pname:4s} 수익 {r['return']*100:7.1f}%  거래 {r['trades']:4d}  승률 {r['win_rate']*100:4.0f}%  "

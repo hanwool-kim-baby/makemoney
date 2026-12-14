@@ -324,6 +324,27 @@ def load_days(data: Path, prev: dict[str, dict[str, float]], start="", end="9999
             yield ddir.name, day, {c: pc[c] for c in day}
 
 
+def load_pickles(folder: Path, start="", end="99999999"):
+    """prep_s4 결과에서 (date, {code: [Bar]}, {code: 기준가}) 와 지수 대용 등락률 {date: [(t, ret)]}."""
+    import pickle
+    files = sorted(Path(folder).glob("*.pkl"))
+    days, mkt, prev_mc = [], {}, None
+    for f in files:
+        d = f.stem
+        with f.open("rb") as fh:
+            obj = pickle.load(fh)
+        m = obj["market"].get("229200") or []
+        if start <= d <= end:
+            day = {c: [Bar(*x) for x in bars] for c, (base, bars) in obj["stocks"].items()}
+            prev = {c: base for c, (base, _) in obj["stocks"].items()}
+            if day:
+                days.append((d, day, prev))
+            if m and prev_mc:
+                mkt[d] = [(x[0], x[4] / prev_mc - 1) for x in m]
+        prev_mc = m[-1][4] if m else None  # 바로 전 거래일 종가 (빠진 날이 있으면 그 전날)
+    return days, mkt
+
+
 def run(days, cfg, mkt: dict | None = None) -> dict:
     cash = cfg["capital"]
     trades: list[Trade] = []
